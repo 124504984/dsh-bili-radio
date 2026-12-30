@@ -100,6 +100,7 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState('');
       const [skipped, setSkipped] = React.useState({});
       const [, setQueueTick] = React.useState(0);
+      const [loadingMore, setLoadingMore] = React.useState(false);
       const queueRef = React.useRef([]);
       const currentRef = React.useRef(null);
       const partsRef = React.useRef([]);
@@ -109,6 +110,9 @@ window.__ModuleLoader__.load({
       const pageRef = React.useRef(1);
       const exhaustedRef = React.useRef(false);
       const loadingMoreRef = React.useRef(false);
+      const queueScrollRef = React.useRef(null);
+      const currentQueueItemRef = React.useRef(null);
+      const lastBatchPageRef = React.useRef(0);
       const prefetchAtRef = React.useRef(0);
       const playTokenRef = React.useRef(0);
       const loadTokenRef = React.useRef(0);
@@ -251,6 +255,7 @@ window.__ModuleLoader__.load({
       const appendNextPage = React.useCallback(async () => {
         if (loadingMoreRef.current || exhaustedRef.current) return;
         loadingMoreRef.current = true;
+        setLoadingMore(true);
         try {
           const items = await fetchPage(categoryRef.current, pageRef.current + 1);
           if (!items.length) {
@@ -267,6 +272,7 @@ window.__ModuleLoader__.load({
           }
         } catch { /* keep current queue */ } finally {
           loadingMoreRef.current = false;
+          setLoadingMore(false);
         }
       }, [fetchPage]);
 
@@ -354,12 +360,13 @@ window.__ModuleLoader__.load({
             setError('没有更多结果');
             return;
           }
-          const known = new Set(queueRef.current.map((v) => v.bvid));
-          const fresh = items.filter((v) => !known.has(v.bvid) && !skippedRef.current[v.bvid]);
-          const use = fresh.length ? fresh : items;
-          queueRef.current = queueRef.current.concat(use);
+          // 「换一批」= 用新一批内容整体替换当前队列（而非追加），避免队列越点越长
+          const use = items.filter((v) => !skippedRef.current[v.bvid]);
+          const list = use.length ? use : items;
+          queueRef.current = list;
           setQueueTick((t) => t + 1);
-          playTrack(use[0]);
+          persistState();
+          playTrack(list[0]);
         } catch {
           setError('加载失败');
         } finally {
@@ -398,6 +405,21 @@ window.__ModuleLoader__.load({
         window.addEventListener('resize', onResize);
         return () => window.removeEventListener('resize', onResize);
       }, []);
+
+      // 队列面板打开时，把当前正在播放的项滚动到可视范围（居中）
+      React.useEffect(() => {
+        if (!showQueue) return undefined;
+        const id = requestAnimationFrame(() => {
+          const el = currentQueueItemRef.current;
+          const container = queueScrollRef.current;
+          if (!el || !container) return;
+          const elRect = el.getBoundingClientRect();
+          const cRect = container.getBoundingClientRect();
+          const delta = (elRect.top - cRect.top) - (cRect.height / 2 - elRect.height / 2);
+          container.scrollTop += delta;
+        });
+        return () => cancelAnimationFrame(id);
+      }, [showQueue]);
 
       const toggle = () => {
         const audio = audioRef.current;
@@ -691,11 +713,12 @@ window.__ModuleLoader__.load({
           h('strong', null, '播放队列（' + queueRef.current.length + '）'),
           h('button', { type: 'button', style: btn, onClick: () => setShowQueue(false) }, '关闭')
         ),
-        h('div', { style: panelBody },
+        h('div', { style: panelBody, ref: queueScrollRef },
           queueRef.current.length ? queueRef.current.map((v, i) => {
             const isCurrent = current && v.bvid === current.bvid;
             return h('button', {
               key: v.bvid + ':' + i, type: 'button',
+              ref: isCurrent ? currentQueueItemRef : undefined,
               style: {
                 ...btn, display: 'block', width: '100%', textAlign: 'left', marginBottom: 4,
                 background: isCurrent ? 'var(--dsw-alias-brand-primary, #2563eb)' : 'transparent',
@@ -705,6 +728,13 @@ window.__ModuleLoader__.load({
               onClick: () => { setShowQueue(false); playTrack(v); },
             }, (i + 1) + '. ' + v.title + (v.author ? ' · ' + v.author : ''));
           }) : h('div', { style: { opacity: 0.7, padding: '8px 0' } }, '队列为空，点「换一批」获取内容')
+        ),
+        h('div', { style: { flex: '0 0 auto', marginTop: 6 } },
+          h('button', {
+            type: 'button', disabled: loadingMore,
+            style: { ...btn, width: '100%' },
+            onClick: appendNextPage,
+          }, loadingMore ? '加载中…' : '下一页（追加一批）')
         )
       ) : null;
 
@@ -757,7 +787,7 @@ window.__ModuleLoader__.load({
               type: 'button', disabled: loading,
               style: { ...btn, flex: '1 1 0', minWidth: 0 },
               onClick: switchBatch,
-            }, loading ? '加载中…' : '换一批（下一批）'),
+            }, loading ? '加载中…' : '换一批'),
             h('button', {
               type: 'button',
               style: { ...btn, flex: '0 0 auto', padding: '0 8px' },
@@ -772,7 +802,7 @@ window.__ModuleLoader__.load({
             }, '♥ ' + favs.length)
           ),
           h('div', { style: row },
-            h('span', { style: { width: 88, flex: '0 0 88px', fontSize: 11, opacity: 0.75, textAlign: 'right' } }, fmt(currentTime) + ' / ' + fmt(duration)),
+            h('span', { style: { width: 88, flex: '0 0 88px', fontSize: 11, opacity: 0.75, textAlign: 'left' } }, fmt(currentTime) + ' / ' + fmt(duration)),
             h('input', {
               type: 'range', min: 0, max: Math.max(1, Math.floor(duration)), step: 1,
               value: Math.min(currentTime, Math.max(1, Math.floor(duration))),
@@ -811,7 +841,7 @@ window.__ModuleLoader__.load({
             }, GAINS.map((g) => h('option', { key: g, value: String(g) }, g + '×'))),
             h('button', {
               type: 'button', disabled: parts.length <= 1,
-              style: { ...btn, width: 70, flex: '0 0 70px', padding: '0 4px' },
+              style: { ...btn, width: 70, flex: '0 0 70px', padding: '0 4px', marginLeft: 'auto' },
               onClick: () => setShowParts(true),
               title: '分集列表', 'aria-label': '分集列表',
             }, '分集' + (parts.length > 1 ? ' (' + parts.length + ')' : ''))
