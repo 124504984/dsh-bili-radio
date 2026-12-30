@@ -611,6 +611,20 @@ window.__ModuleLoader__.load({
         persistState();
       }, [category, current, playing]);
 
+      // 注入滑块样式：缩小进度条/音量的拖动圆点并细化轨道（内联样式无法命中伪元素）
+      React.useEffect(() => {
+        const id = 'bili-radio-range-style';
+        if (document.getElementById(id)) return;
+        const el = document.createElement('style');
+        el.id = id;
+        el.textContent = '.bili-range{-webkit-appearance:none;appearance:none;background:transparent;cursor:pointer;outline:none;}'
+          + '.bili-range::-webkit-slider-runnable-track{height:4px;border-radius:2px;background:var(--dsw-alias-border-l1,rgba(128,128,128,0.35));}'
+          + '.bili-range::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:10px;height:10px;margin-top:-3px;border:none;border-radius:50%;background:var(--dsw-alias-brand-primary,#2563eb);}'
+          + '.bili-range::-moz-range-track{height:4px;border-radius:2px;background:var(--dsw-alias-border-l1,rgba(128,128,128,0.35));}'
+          + '.bili-range::-moz-range-thumb{width:10px;height:10px;border:none;border-radius:50%;background:var(--dsw-alias-brand-primary,#2563eb);}';
+        document.head.appendChild(el);
+      }, []);
+
       const onPointerDown = (e) => {
         if (e.button !== 0 || (e.target.closest && e.target.closest('button, a, input, select'))) return;
         dragRef.current = { id: e.pointerId, dx: e.clientX - pos.x, dy: e.clientY - pos.y, x: pos.x, y: pos.y };
@@ -802,12 +816,12 @@ window.__ModuleLoader__.load({
             }, '♥ ' + favs.length)
           ),
           h('div', { style: row },
-            h('span', { style: { width: 88, flex: '0 0 88px', fontSize: 11, opacity: 0.75, textAlign: 'left' } }, fmt(currentTime) + ' / ' + fmt(duration)),
+            h('span', { style: { flex: '0 0 auto', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums', fontSize: 11, opacity: 0.75 } }, fmt(currentTime) + ' / ' + fmt(duration)),
             h('input', {
-              type: 'range', min: 0, max: Math.max(1, Math.floor(duration)), step: 1,
+              type: 'range', className: 'bili-range', min: 0, max: Math.max(1, Math.floor(duration)), step: 1,
               value: Math.min(currentTime, Math.max(1, Math.floor(duration))),
               onChange: (e) => { const a = audioRef.current; if (a) a.currentTime = Number(e.target.value); },
-              style: { flex: '1 1 auto', minWidth: 0, accentColor: 'var(--dsw-alias-brand-primary, #2563eb)' },
+              style: { flex: '1 1 auto', minWidth: 0, height: 14 },
               title: '进度条', 'aria-label': '进度条',
             }),
             h('select', {
@@ -824,9 +838,9 @@ window.__ModuleLoader__.load({
           h('div', { style: { ...row, marginBottom: 0 } },
             h('span', { style: { fontSize: 11, opacity: 0.75 } }, '音量'),
             h('input', {
-              type: 'range', min: 0, max: 1, step: 0.01, value: volume,
+              type: 'range', className: 'bili-range', min: 0, max: 1, step: 0.01, value: volume,
               onChange: (e) => setVolume(Number(e.target.value)),
-              style: { width: 60, flex: '0 0 60px', accentColor: 'var(--dsw-alias-brand-primary, #2563eb)' },
+              style: { width: 60, flex: '0 0 60px', height: 14 },
               title: '音量', 'aria-label': '音量',
             }),
             h('select', {
