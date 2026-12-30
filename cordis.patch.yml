@@ -1,0 +1,4 @@
+- insert:
+    - id: bili-radio
+      name: '@zmx/dsh-bili-radio'
+      config: {}
