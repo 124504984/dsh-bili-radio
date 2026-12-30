@@ -203,12 +203,7 @@ window.__ModuleLoader__.load({
         favModeRef.current = Boolean(opts.favMode);
         const resumeSec = opts.resumeSec || 0;
         const noSkip = Boolean(opts.noSkip);
-        if (page && page.cid) {
-          attachAndPlay(item.bvid, page.cid, token, resumeSec, noSkip);
-          return;
-        }
-        setPartsState([]);
-        setShowParts(false);
+        // 始终加载分集列表：保证分集面板有内容、播完能续播下一集；指定了分集则播它，否则播第一集
         try {
           const res = await fetch('/bili-radio/parts?bvid=' + encodeURIComponent(item.bvid));
           if (token !== playTokenRef.current) return;
@@ -220,9 +215,10 @@ window.__ModuleLoader__.load({
             return;
           }
           setPartsState(list);
-          setActivePart(list[0]);
-          activePartRef.current = list[0];
-          attachAndPlay(item.bvid, list[0].cid, token, resumeSec, noSkip);
+          const target = (page && page.cid && list.find((p) => p.cid === page.cid)) ? page : list[0];
+          setActivePart(target);
+          activePartRef.current = target;
+          attachAndPlay(item.bvid, target.cid, token, resumeSec, noSkip);
         } catch {
           if (token === playTokenRef.current) setError('分集获取失败');
         }
@@ -374,11 +370,11 @@ window.__ModuleLoader__.load({
         }
       }, [playTrack, fetchPage]);
 
+      // 分类切换不自动加载队列：由调用方（标签点击/恢复/收藏）自行决定队列来源，杜绝异步加载覆盖手动设置的队列
       React.useEffect(() => {
         categoryRef.current = category;
-        loadCategory(category, false);
         return () => clearTimeout(errorTimerRef.current);
-      }, [category, loadCategory]);
+      }, [category]);
 
       React.useEffect(() => {
         const audio = audioRef.current;
@@ -465,6 +461,7 @@ window.__ModuleLoader__.load({
           audio.load();
           ignoreErrorRef.current = false;
         }
+        loadCategory(cat, false);
       };
 
       const isFav = (bvid) => favs.some((f) => f.bvid === bvid);
@@ -500,6 +497,7 @@ window.__ModuleLoader__.load({
         const item = { bvid: fav.bvid, title: fav.title, author: fav.author };
         const page = fav.cid ? { page: fav.page, cid: fav.cid, part: fav.part } : null;
         const resumeSec = fav.pos || 0;
+        // 点击收藏：队列只保留被点击项（不再重置为整个分类第 1 页）
         if (fav.category && fav.category !== categoryRef.current) {
           setCategory(fav.category);
           ++playTokenRef.current;
@@ -507,9 +505,10 @@ window.__ModuleLoader__.load({
           clearTimeout(errorTimerRef.current);
           skippedRef.current = {};
           setSkipped({});
+          categoryRef.current = fav.category;
           pageRef.current = 1;
           exhaustedRef.current = false;
-          queueRef.current = [];
+          queueRef.current = [item];
           setQueueTick((t) => t + 1);
           setCurrent(item);
           currentRef.current = item;
@@ -529,19 +528,12 @@ window.__ModuleLoader__.load({
             audio.load();
             ignoreErrorRef.current = false;
           }
-          const token = ++playTokenRef.current;
-          fetchPage(fav.category, 1).then((items) => {
-            if (token !== playTokenRef.current) return;
-            queueRef.current = items.filter((v) => !skippedRef.current[v.bvid]);
-            setQueueTick((t) => t + 1);
-            pageRef.current = 1;
-            exhaustedRef.current = items.length === 0;
-            playTrack(item, page, { favMode: true, resumeSec });
-          }).catch(() => {
-            if (token !== playTokenRef.current) return;
-            playTrack(item, page, { favMode: true, resumeSec });
-          });
+          playTrack(item, page, { favMode: true, resumeSec });
         } else {
+          queueRef.current = [item];
+          setQueueTick((t) => t + 1);
+          pageRef.current = 1;
+          exhaustedRef.current = false;
           playTrack(item, page, { favMode: true, resumeSec });
         }
       };
@@ -570,6 +562,7 @@ window.__ModuleLoader__.load({
           category: categoryRef.current,
           queue: queueRef.current.map((v) => ({ bvid: v.bvid, title: v.title, author: v.author || '' })),
           index: idx >= 0 ? idx : 0,
+          page: pageRef.current,
           part: activePartRef.current
             ? { cid: activePartRef.current.cid, page: activePartRef.current.page, part: activePartRef.current.part }
             : null,
@@ -586,24 +579,32 @@ window.__ModuleLoader__.load({
         persistState();
       };
 
-      // 挂载时恢复上次播放状态并尝试续播（自动播放被拦截则停在保存位置）
+      // 挂载时恢复上次播放状态并尝试续播（自动播放被拦截则停在保存位置）；无有效存档则加载默认分类
       React.useEffect(() => {
         if (restoredRef.current) return;
         restoredRef.current = true;
         const st = readState();
-        if (!st) return;
+        if (!st) {
+          loadCategory('music', false);
+          return;
+        }
         const cat = CATEGORIES.some((c) => c.id === st.category) ? st.category : 'music';
         const idx = Math.min(Math.max(0, Number(st.index) || 0), st.queue.length - 1);
         const item = st.queue[idx];
-        if (!item || !item.bvid) return;
+        if (!item || !item.bvid) {
+          categoryRef.current = cat;
+          setCategory(cat);
+          loadCategory(cat, false);
+          return;
+        }
         categoryRef.current = cat;
         setCategory(cat);
         queueRef.current = st.queue;
         setQueueTick((t) => t + 1);
-        pageRef.current = 1;
+        pageRef.current = Number(st.page) || 1;
         const part = st.part && st.part.cid ? { cid: st.part.cid, page: st.part.page, part: st.part.part } : null;
         playTrack(item, part, { favMode: Boolean(st.favMode), resumeSec: Number(st.pos) || 0, noSkip: true });
-      }, [playTrack]);
+      }, [playTrack, loadCategory]);
 
       // 分类/当前曲目/播放状态变化时落盘
       React.useEffect(() => {
