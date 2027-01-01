@@ -76,11 +76,57 @@ function cleanText(s) {
   return String(s || '').replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim();
 }
 
-async function searchCategory(categoryId, page = 1) {
+const SEARCH_FILTERS = {
+  music: {
+    include: /音乐|歌曲|歌单|mv|现场|演唱会|翻唱|原创|钢琴|吉他|架子鼓|演奏|乐队|纯音乐|电台|专辑|单曲|新歌|ost|bgm|live|remix|说唱|民谣|摇滚|流行|古风|华语|欧美|乐评|声乐|合唱|编曲|作曲|乐器|分享|无损|hifi|hi-res|歌词|听歌|音质|官方|音乐综合|音乐现场/,
+    excludeTitle: /reaction|聊聊|锐评|直播|教程|教学|解说|drum|鼓手|架子鼓|ai\s*mv|ai音乐|鬼畜|整活|盘点|对比|\bpk\b/i,
+  },
+  novel: {
+    include: /有声|听书|说书|评书|广播剧|演播|朗读|读书|小说|文学|睡前故事|多人剧|动态漫\.广播剧/,
+    excludeTitle: /^(?!.*(?:有声|听书|广播剧|小说|演播|朗读)).*(?:reaction|解说|影评|盘点|聊聊|锐评|混剪|教程|教学)/i,
+  },
+  comedy: {
+    include: /相声|小品|二人转|双簧|快板|评书|单口|群口|对口|脱口秀|喜人|开心麻花|德云社|喜剧|搞笑|春晚|笑剧|滑稽/,
+    excludeTitle: /ai\s*mv|ai音乐|ai名场面|ai翻唱|新歌|官方mv|官方\s+mv|drum|\bcover\b|架子鼓|鼓手|演奏|钢琴|吉他|教程|教学|reaction|解说|影评|乐评|盘点|锐评|聊聊|混剪|鬼畜|直播/i,
+  },
+};
+
+const normalizeMatchText = (s) => cleanText(s).toLowerCase().replace(/[\s\-_~～·｜|/\\,，。.!！?？:：;；'"“”‘’《》「」【】\[\]()（）]+/g, '');
+
+export function filterSearchResults(items, categoryId, rawQuery = '') {
+  const rule = SEARCH_FILTERS[categoryId];
+  if (!rule) return [];
+  const tokens = String(rawQuery || '').toLowerCase().split(/\s+/).map(normalizeMatchText).filter(Boolean);
+  return (items || []).filter((item) => {
+    const title = String(item.title || '');
+    if (rule.excludeTitle && rule.excludeTitle.test(title)) return false;
+    const allText = normalizeMatchText([title, item.tag, item.author, item.description, item.typename].filter(Boolean).join(' '));
+    if (tokens.length && !tokens.some((t) => allText.includes(t))) return false;
+    const categoryText = normalizeMatchText([title, item.tag, item.typename, item.author].filter(Boolean).join(' '));
+    return rule.include.test(categoryText);
+  });
+}
+
+export function buildSearchPlan(categoryId, rawQuery = '') {
   const category = CATEGORIES.find((c) => c.id === categoryId);
   if (!category) throw new Error('unknown category');
-  const batches = await Promise.all(category.queries.slice(0, 2).map(async (keyword) => {
-    const url = 'https://api.bilibili.com/x/web-interface/search/type?search_type=video&order=click&page=' + encodeURIComponent(page)
+  const query = String(rawQuery || '').trim().slice(0, 80);
+  if (query) return { query, keywords: [query], order: 'totalrank', filterByCategory: true };
+  return { query: '', keywords: category.queries.slice(0, 2), order: 'click', filterByCategory: false };
+}
+
+export function buildSearchKeywords(categoryId, rawQuery = '') {
+  return buildSearchPlan(categoryId, rawQuery).keywords;
+}
+
+async function searchCategory(categoryId, page = 1, rawQuery = '') {
+  const category = CATEGORIES.find((c) => c.id === categoryId);
+  if (!category) throw new Error('unknown category');
+  // 用户搜索：只把输入内容交给上游，并使用综合排序保留相关性；分类标签用于本地筛选，不拼进关键词。
+  // 分类浏览：沿用原来的热门候选池 + 随机顺序。
+  const plan = buildSearchPlan(categoryId, rawQuery);
+  const settled = await Promise.allSettled(plan.keywords.map(async (keyword) => {
+    const url = 'https://api.bilibili.com/x/web-interface/search/type?search_type=video&order=' + plan.order + '&page=' + encodeURIComponent(page)
       + '&keyword=' + encodeURIComponent(keyword);
     const resp = await get(url);
     const data = JSON.parse(resp.body);
@@ -92,18 +138,25 @@ async function searchCategory(categoryId, page = 1) {
       duration: v.duration,
       tag: cleanText(v.tag),
       typename: v.typename,
+      description: cleanText(v.description),
       play: v.play,
       isPay: Boolean(v.is_pay || v.badgepay || v.is_charge_video),
       parts: Number(v.episode_count_text && v.episode_count_text.match(/\d+/)?.[0]) || 0,
       category: categoryId,
     }));
   }));
+  const batches = settled.filter((r) => r.status === 'fulfilled').map((r) => r.value);
+  if (!batches.length) throw settled[0]?.reason || new Error('search failed');
   const seen = new Set();
-  const items = [];
+  let items = [];
   for (const v of batches.flat()) {
     if (!v.bvid || v.isPay || seen.has(v.bvid)) continue;
     seen.add(v.bvid);
     items.push(v);
+  }
+  if (plan.filterByCategory) {
+    items = filterSearchResults(items, categoryId, plan.query);
+    return items.slice(0, 30);
   }
   for (let i = items.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -217,6 +270,7 @@ export function createBiliRadioRoutes(ctx) {
       const items = await searchCategory(
         url.searchParams.get('category') || 'music',
         Number(url.searchParams.get('page')) || 1,
+        url.searchParams.get('q') || '',
       );
       json(res, 200, { items });
     } catch (err) {

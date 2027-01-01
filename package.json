@@ -1,6 +1,6 @@
 {
   "name": "@zmx/dsh-bili-radio",
-  "version": "0.1.0",
+  "version": "0.2.7",
   "type": "module",
   "engines": {
     "dsh": "^0.4.0-rc.1"
