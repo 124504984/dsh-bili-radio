@@ -24,9 +24,26 @@ window.__ModuleLoader__.load({
     const RATES = [1, 1.5, 2, 3];
     const POP_H = { parts: 380, queue: 400, favs: 360 };
     const SEARCH_TIPS = {
-      music: '搜歌名、歌手或现场',
-      novel: '搜书名、作者或主播',
-      comedy: '搜段子、演员或合集',
+      music: '搜歌名/歌手（可多词）',
+      novel: '搜书名/作者（可多词）',
+      comedy: '搜段子/演员（可多词）',
+    };
+    const SOURCES = [
+      { id: 'bili', label: 'bilibili' },
+      { id: 'xmly', label: '喜马拉雅' },
+    ];
+    const SOURCE_KEY = 'bili-radio-source';
+    const PODCAST_CATEGORIES = [
+      { id: '音乐', label: '音乐' },
+      { id: '有声书', label: '有声书' },
+      { id: '相声评书', label: '相声评书' },
+    ];
+    const PODCAST_HINT = '选择分类 · 点「换一批」播放免费音频';
+    const readSource = () => {
+      try {
+        const v = localStorage.getItem(SOURCE_KEY);
+        return SOURCES.some((s) => s.id === v) ? v : 'bili';
+      } catch { return 'bili'; }
     };
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
     const svg = (size, extraStyle, ...children) => h('svg', {
@@ -143,6 +160,7 @@ window.__ModuleLoader__.load({
       .bili-search-btn:disabled{cursor:progress;opacity:.65}
       .bili-search-btn svg{width:15px;height:15px;stroke-width:2.2}
       .bili-spinner{display:block;width:14px;height:14px;border-radius:50%;border:1.8px solid rgba(10,122,105,.25);border-top-color:#0A7A69;animation:bili-spin .8s linear infinite}
+      .bili-xmly-hint{margin-top:9px;padding:7px 10px;font-size:11.5px;line-height:1.3;font-weight:500;color:#7FA39B;text-align:center;letter-spacing:.02em;border-radius:9px;background:rgba(255,255,255,.55);border:1px dashed #D4E6E0}
 
       .bili-quick{display:grid;grid-template-columns:1.18fr 1fr 1fr;gap:6px;margin-top:8px}
       .bili-quick-btn{height:var(--bili-ctl-h);border-radius:var(--bili-ctl-r);display:flex;align-items:center;justify-content:center;gap:5px;font-size:11.5px;line-height:1;font-weight:600;color:#4C766D;background:transparent;border:0;white-space:nowrap;box-shadow:none;transition:background .15s,color .15s}
@@ -171,7 +189,12 @@ window.__ModuleLoader__.load({
       .bili-fav-btn:hover{background:#EAF5F1;color:#178A78}
       .bili-fav-btn.is-fav{color:#D36B59}
       .bili-fav-btn svg{width:15px;height:15px}
-      .bili-notice{margin-top:8px;padding:6px 9px;border-radius:8px;font-size:10.5px;line-height:1.45;color:#A0482D;background:#FCEDE6;border:1px solid #F2D5C8}
+      .bili-alert-slot{position:relative;margin-top:9px}
+      .bili-alert-slot .bili-search,.bili-alert-slot .bili-xmly-hint{margin-top:0}
+      .bili-alert{position:absolute;inset:0;display:flex;align-items:center;gap:6px;padding:0 5px 0 10px;border-radius:9px;background:#FDEBEA;border:1px solid #F3C9C4;box-shadow:0 2px 8px rgba(160,60,50,.10)}
+      .bili-alert-text{flex:1;min-width:0;font-size:11.5px;line-height:1.3;font-weight:500;color:#B4453C;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .bili-alert-close{flex:none;width:20px;height:20px;display:flex;align-items:center;justify-content:center;border:none;background:transparent;color:#B4453C;cursor:pointer;border-radius:6px}
+      .bili-alert-close:hover{background:rgba(180,69,60,.10)}
 
       .bili-player{margin-top:10px;padding-top:10px;border-top:1px solid #D8EAE4}
       .bili-control-row{display:flex;align-items:center;gap:8px;height:28px}
@@ -345,6 +368,7 @@ window.__ModuleLoader__.load({
       const [pos, setPos] = React.useState(readPos);
       const dragRef = React.useRef(null);
       const [category, setCategory] = React.useState('music');
+      const [source, setSource] = React.useState(readSource);
       const [expanded, setExpanded] = React.useState(false);
       const [loading, setLoading] = React.useState(false);
       const [current, setCurrent] = React.useState(null);
@@ -374,12 +398,17 @@ window.__ModuleLoader__.load({
       const partsRef = React.useRef([]);
       const activePartRef = React.useRef(null);
       const categoryRef = React.useRef('music');
+      const sourceRef = React.useRef(source);
       const skippedRef = React.useRef({});
       const pageRef = React.useRef(1);
       const exhaustedRef = React.useRef(false);
       const loadingMoreRef = React.useRef(false);
       const queueScrollRef = React.useRef(null);
       const currentQueueItemRef = React.useRef(null);
+      const partsScrollRef = React.useRef(null);
+      const currentPartItemRef = React.useRef(null);
+      const favsScrollRef = React.useRef(null);
+      const currentFavItemRef = React.useRef(null);
       const lastBatchPageRef = React.useRef(0);
       const prefetchAtRef = React.useRef(0);
       const playTokenRef = React.useRef(0);
@@ -387,6 +416,22 @@ window.__ModuleLoader__.load({
       const searchTokenRef = React.useRef(0);
       const queryRef = React.useRef('');
       const errorTimerRef = React.useRef(null);
+      // 渐进补全：服务端后台续拉期间为 true；轮询定时器与单次刷新逻辑
+      const partsPendingRef = React.useRef(false);
+      const partsRefreshTimerRef = React.useRef(null);
+      // 播放失败：在提示条槽位悬浮短告警，3 秒后自动跳过队列当前项（整张专辑，非专辑内下一分集）；
+      // 告警自身 3 秒自动消失，另带 × 手动关闭
+      const handlePlayFail = (msg) => {
+        clearTimeout(errorTimerRef.current);
+        setError(msg);
+        errorTimerRef.current = setTimeout(() => next(true, true), 3000);
+      };
+      // 告警 3 秒自动消失；error 变化（含清空）时重置计时，× 按钮手动关闭走 setError('')
+      React.useEffect(() => {
+        if (!error) return undefined;
+        const t = setTimeout(() => setError(''), 3000);
+        return () => clearTimeout(t);
+      }, [error]);
       const ignoreErrorRef = React.useRef(false);
       const favModeRef = React.useRef(false);
       const posSaveRef = React.useRef(0);
@@ -403,10 +448,41 @@ window.__ModuleLoader__.load({
       const selectMenuRef = React.useRef(null);
       const rateBtnRef = React.useRef(null);
       const gainBtnRef = React.useRef(null);
+      const sourceBtnRef = React.useRef(null);
 
       const setPartsState = (list) => {
         partsRef.current = list || [];
         setParts(partsRef.current);
+      };
+
+      // 单次拉取分集增长：数据驱动更新分集状态（仅列表与计数变化），不触碰播放与页面布局
+      const refreshXmlyParts = async (item, token) => {
+        try {
+          const res = await fetch('/bili-radio/xmly-tracks?albumId=' + encodeURIComponent(item.albumId));
+          if (token !== playTokenRef.current) return null;
+          const data = await res.json();
+          const list = data.parts || [];
+          if (list.length && list.length !== partsRef.current.length) {
+            item.parts = list;
+            setPartsState(list);
+            persistStateThrottled();
+          }
+          partsPendingRef.current = data.done !== true;
+          return list;
+        } catch { return null; }
+      };
+      // 后台续拉期间每 3s 轮询一次（服务端缓存命中，不产生上游请求）；done 后自动停
+      const startPartsRefresh = (item, pending) => {
+        clearTimeout(partsRefreshTimerRef.current);
+        partsPendingRef.current = Boolean(pending);
+        if (!pending) return;
+        const token = playTokenRef.current;
+        const poll = async () => {
+          await refreshXmlyParts(item, token);
+          if (token !== playTokenRef.current) return;
+          if (partsPendingRef.current) partsRefreshTimerRef.current = setTimeout(poll, 3000);
+        };
+        partsRefreshTimerRef.current = setTimeout(poll, 3000);
       };
 
       const ensureAudioGraph = React.useCallback(() => {
@@ -432,12 +508,15 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
+      // 返回 { items, exhausted }：exhausted 由服务端判定（喜马拉雅=上游真到底；B 站=空结果），
+      // 拉取失败走 throw，客户端不得据此标记「没有更多」
       const fetchPage = React.useCallback(async (cat, page, query = '') => {
         const q = String(query || '').trim();
-        const res = await fetch('/bili-radio/search?category=' + encodeURIComponent(cat) + '&page=' + page + (q ? '&q=' + encodeURIComponent(q) : ''));
+        const res = await fetch('/bili-radio/search?source=' + encodeURIComponent(sourceRef.current)
+          + '&category=' + encodeURIComponent(cat) + '&page=' + page + (q ? '&q=' + encodeURIComponent(q) : ''));
         if (!res.ok) throw new Error('search ' + res.status);
         const data = await res.json();
-        return data.items || [];
+        return { items: data.items || [], exhausted: data.exhausted === true };
       }, []);
 
       const attachAndPlay = (bvid, cid, token, resumeSec = 0, noSkip = false) => {
@@ -455,14 +534,60 @@ window.__ModuleLoader__.load({
           }
         };
         audio.addEventListener('loadedmetadata', seekTo, { once: true });
-        audio.play().then(() => setPlaying(true)).catch(() => {
+        audio.play().then(() => { setPlaying(true); }).catch(() => {
           if (token !== playTokenRef.current) return;
           setPlaying(false);
           // 恢复播放时自动播放被浏览器拦截：停在保存位置，不跳曲
           if (noSkip) return;
-          setError('无法播放，正在跳过');
-          clearTimeout(errorTimerRef.current);
-          errorTimerRef.current = setTimeout(() => next(true), 600);
+          handlePlayFail('内容无法加载，3秒后跳过');
+        });
+      };
+
+      const attachAndPlaySrc = (src, token, resumeSec = 0, noSkip = false) => {
+        const audio = audioRef.current;
+        if (!audio || token !== playTokenRef.current) return;
+        ensureAudioGraph();
+        ignoreErrorRef.current = true;
+        audio.pause();
+        audio.src = '/bili-radio/stream?src=' + encodeURIComponent(src);
+        audio.load();
+        ignoreErrorRef.current = false;
+        const seekTo = () => {
+          if (resumeSec > 1 && Number.isFinite(audio.duration) && resumeSec < audio.duration - 5) {
+            try { audio.currentTime = resumeSec; } catch { /* ignore */ }
+          }
+        };
+        audio.addEventListener('loadedmetadata', seekTo, { once: true });
+        audio.play().then(() => { setPlaying(true); }).catch(() => {
+          if (token !== playTokenRef.current) return;
+          setPlaying(false);
+          if (noSkip) return;
+          handlePlayFail('内容无法加载，3秒后跳过');
+        });
+      };
+
+      // 喜马拉雅原生分集：服务端按 trackId 现取签名播放 URL 再代理（URL 有时效，不能前端缓存）
+      // albumId 透传给服务端：VIP/付费分集或 CDN 鉴权拒绝时服务端据此记住坏专辑
+      const attachAndPlayTrackId = (trackId, token, resumeSec = 0, noSkip = false, albumId = '') => {
+        const audio = audioRef.current;
+        if (!audio || token !== playTokenRef.current) return;
+        ensureAudioGraph();
+        ignoreErrorRef.current = true;
+        audio.pause();
+        audio.src = '/bili-radio/stream?trackId=' + encodeURIComponent(trackId) + (albumId ? '&albumId=' + encodeURIComponent(albumId) : '');
+        audio.load();
+        ignoreErrorRef.current = false;
+        const seekTo = () => {
+          if (resumeSec > 1 && Number.isFinite(audio.duration) && resumeSec < audio.duration - 5) {
+            try { audio.currentTime = resumeSec; } catch { /* ignore */ }
+          }
+        };
+        audio.addEventListener('loadedmetadata', seekTo, { once: true });
+        audio.play().then(() => { setPlaying(true); }).catch(() => {
+          if (token !== playTokenRef.current) return;
+          setPlaying(false);
+          if (noSkip) return;
+          handlePlayFail('内容无法加载，3秒后跳过');
         });
       };
 
@@ -480,6 +605,50 @@ window.__ModuleLoader__.load({
         favModeRef.current = Boolean(opts.favMode);
         const resumeSec = opts.resumeSec || 0;
         const noSkip = Boolean(opts.noSkip);
+        // 喜马拉雅原生专辑：分集渐进加载（条目携带 albumId）——服务端先回第 1 页即播，后台续拉期间轮询增长
+        if (item.albumId) {
+          try {
+            const res = await fetch('/bili-radio/xmly-tracks?albumId=' + encodeURIComponent(item.albumId));
+            if (token !== playTokenRef.current) return;
+            const data = await res.json();
+            const list = data.parts || [];
+            if (!list.length) {
+              setError('无可用分集');
+              return;
+            }
+            item.parts = list; // 回写队列条目：切集/收藏/持久化复用，避免重复请求
+            setPartsState(list);
+            startPartsRefresh(item, data.done !== true);
+            const target = (page && list.find((p) => p.page === page.page)) || list[0];
+            setActivePart(target);
+            activePartRef.current = target;
+            attachAndPlayTrackId(target.trackId, token, resumeSec, noSkip, item.albumId);
+          } catch {
+            if (token === playTokenRef.current) setError('分集获取失败');
+          }
+          return;
+        }
+        // 播客专辑：分集内嵌在条目里，直接播指定分集或第一集，无需向上游取 pagelist
+        if (item.parts && item.parts.length) {
+          const list = item.parts;
+          setPartsState(list);
+          const target = (page && list.find((p) => p.page === page.page)) || list[0];
+          setActivePart(target);
+          activePartRef.current = target;
+          if (target.src) attachAndPlaySrc(target.src, token, resumeSec, noSkip);
+          else attachAndPlayTrackId(target.trackId, token, resumeSec, noSkip, item.albumId || '');
+          return;
+        }
+        // 旧版单集直连条目（兼容历史存档）：单集本身就是分集
+        if (item.src) {
+          const list = [{ page: 1, cid: 0, part: item.title, duration: 0 }];
+          setPartsState(list);
+          const target = list[0];
+          setActivePart(target);
+          activePartRef.current = target;
+          attachAndPlaySrc(item.src, token, resumeSec, noSkip);
+          return;
+        }
         // 始终加载分集列表：保证分集面板有内容、播完能续播下一集；指定了分集则播它，否则播第一集
         try {
           const res = await fetch('/bili-radio/parts?bvid=' + encodeURIComponent(item.bvid));
@@ -502,13 +671,22 @@ window.__ModuleLoader__.load({
       }, []);
 
       // 合集分集续播：当前合集还有下一集则播放它并返回 true，否则返回 false（交给队列逻辑）
-      const playNextPart = React.useCallback(() => {
+      const playNextPart = React.useCallback(async () => {
         const item = currentRef.current;
-        const plist = partsRef.current;
+        let plist = partsRef.current;
         const cur = activePartRef.current;
         if (!item || !cur || plist.length < 2) return false;
-        const idx = plist.findIndex((p) => p.cid === cur.cid);
-        if (idx < 0 || idx + 1 >= plist.length) return false;
+        let idx = plist.findIndex((p) => p.page === cur.page);
+        if (idx < 0) return false;
+        // 已到列表末尾但服务端仍在后台补全：先拉一次，若增长则续播新末集，否则落回队列逻辑
+        if (idx + 1 >= plist.length && partsPendingRef.current && item.albumId) {
+          const list = await refreshXmlyParts(item, playTokenRef.current);
+          if (list && list.length > plist.length) {
+            plist = partsRef.current;
+            idx = plist.findIndex((p) => p.page === cur.page);
+          }
+        }
+        if (idx + 1 >= plist.length) return false;
         playTrack(item, plist[idx + 1]);
         return true;
       }, [playTrack]);
@@ -519,7 +697,7 @@ window.__ModuleLoader__.load({
         const plist = partsRef.current;
         const cur = activePartRef.current;
         if (!item || !cur || plist.length < 2) return false;
-        const idx = plist.findIndex((p) => p.cid === cur.cid);
+        const idx = plist.findIndex((p) => p.page === cur.page);
         if (idx <= 0) return false;
         playTrack(item, plist[idx - 1]);
         return true;
@@ -530,9 +708,11 @@ window.__ModuleLoader__.load({
         loadingMoreRef.current = true;
         setLoadingMore(true);
         try {
-          const items = await fetchPage(categoryRef.current, pageRef.current + 1, queryRef.current);
+          const data = await fetchPage(categoryRef.current, pageRef.current + 1, queryRef.current);
+          const items = data.items;
           if (!items.length) {
-            exhaustedRef.current = true;
+            // 仅服务端确认上游到底才标记 exhausted；拉取失败保持可重试
+            if (data.exhausted) exhaustedRef.current = true;
             return;
           }
           pageRef.current += 1;
@@ -556,12 +736,13 @@ window.__ModuleLoader__.load({
         setLoading(true);
         setError('');
         try {
-          const items = await fetchPage(cat, 1);
+          const data = await fetchPage(cat, 1);
           if (token !== loadTokenRef.current) return;
+          const items = data.items;
           queueRef.current = items.filter((v) => !skippedRef.current[v.bvid]);
           setQueueTick((t) => t + 1);
           pageRef.current = 1;
-          exhaustedRef.current = items.length === 0;
+          exhaustedRef.current = data.exhausted;
           persistState();
           if (autoplay && queueRef.current.length) playTrack(queueRef.current[0]);
         } catch {
@@ -571,9 +752,10 @@ window.__ModuleLoader__.load({
         }
       }, [playTrack, fetchPage]);
 
-      const next = React.useCallback(async (skipCurrent = false) => {
-        // 合集分集优先：当前合集还有下一集则先续播，播完最后一集才落回队列逻辑
-        if (playNextPart()) return;
+      const next = React.useCallback(async (skipCurrent = false, queueOnly = false) => {
+        // 合集分集优先：当前合集还有下一集则先续播，播完最后一集才落回队列逻辑；
+        // queueOnly=true 时跳过续播分集，直接按队列跳过当前项（播放失败告警的 3 秒跳过走此通道）
+        if (!queueOnly && await playNextPart()) return;
         const token = ++playTokenRef.current;
         if (skipCurrent && currentRef.current) {
           const bad = currentRef.current.bvid;
@@ -619,32 +801,46 @@ window.__ModuleLoader__.load({
       }, [playTrack, playPrevPart]);
 
       const switchBatch = React.useCallback(async () => {
+        // 点击即停：立即暂停当前播放并清除待跳过计时，不等新一批加载完成
+        const audio = audioRef.current;
+        if (audio) audio.pause();
+        setPlaying(false);
+        clearTimeout(errorTimerRef.current);
         setLoading(true);
         setError('');
         try {
           const query = queryRef.current;
-          if (query) {
-            if (exhaustedRef.current) {
-              pageRef.current = 1;
-              exhaustedRef.current = false;
-            } else {
-              pageRef.current += 1;
-            }
+          // 「换一批」= 顺序翻到下一页并整体替换队列；到底后从第 1 页开始新一轮（不再随机跳页）
+          if (exhaustedRef.current) {
+            pageRef.current = 1;
+            exhaustedRef.current = false;
           } else {
-            if (exhaustedRef.current || pageRef.current >= 8) {
-              pageRef.current = 1 + Math.floor(Math.random() * 4);
-              exhaustedRef.current = false;
-            } else {
-              pageRef.current += 1;
+            pageRef.current += 1;
+          }
+          let data = await fetchPage(categoryRef.current, pageRef.current, query);
+          if (!data.items.length) {
+            if (!data.exhausted) {
+              // 上游拉取失败（WAF/网络）：不标 exhausted、页码回退一步，下次点击可重试同一页
+              pageRef.current = Math.max(1, pageRef.current - 1);
+              setError('加载失败，请稍后重试');
+              return;
+            }
+            // 上游真到底：已在第 1 页则确实没有更多；否则回卷到第 1 页开始新一轮
+            if (pageRef.current === 1) {
+              exhaustedRef.current = true;
+              setError(query ? '该搜索词暂时没有更多结果' : '没有更多结果');
+              return;
+            }
+            pageRef.current = 1;
+            data = await fetchPage(categoryRef.current, 1, query);
+            if (!data.items.length) {
+              exhaustedRef.current = true;
+              setError(query ? '该搜索词暂时没有更多结果' : '没有更多结果');
+              return;
             }
           }
-          const items = await fetchPage(categoryRef.current, pageRef.current, query);
-          if (!items.length) {
-            exhaustedRef.current = true;
-            setError(query ? '该搜索词暂时没有更多结果' : '没有更多结果');
-            return;
-          }
-          exhaustedRef.current = false;
+          const items = data.items;
+          exhaustedRef.current = data.exhausted;
           // 「换一批」= 用新一批内容整体替换当前队列（而非追加），避免队列越点越长
           const use = items.filter((v) => !skippedRef.current[v.bvid]);
           const list = use.length ? use : items;
@@ -669,9 +865,13 @@ window.__ModuleLoader__.load({
       const togglePopover = (name) => {
         // 同一个列表按钮再点一次即关闭；点其它列表按钮则切换到对应列表。
         setSelectMenu(null);
+        // 打开分集列表 = WAF 断点续拉的触发时机之一：立即拉一次（服务端按冷却期决定是否续拉）
+        const openingParts = name === 'parts' && !showParts && partsPendingRef.current
+          && currentRef.current && currentRef.current.albumId;
         setShowParts((v) => (name === 'parts' ? !v : false));
         setShowQueue((v) => (name === 'queue' ? !v : false));
         setShowFavs((v) => (name === 'favs' ? !v : false));
+        if (openingParts) refreshXmlyParts(currentRef.current, playTokenRef.current);
       };
 
       // 倍速/音量增强使用自绘 small 下拉：不受操作系统原生 select 字体影响。
@@ -682,8 +882,9 @@ window.__ModuleLoader__.load({
         setSelectMenu((cur) => {
           if (cur && cur.kind === kind) return null;
           const r = button.getBoundingClientRect();
-          const width = 72;
-          const needed = 4 * 30 + 10;
+          const width = kind === 'source' ? 112 : 72;
+          const optCount = kind === 'source' ? SOURCES.length : 4;
+          const needed = optCount * 30 + 10;
           const spaceBelow = viewport.h - r.bottom - 5 - EDGE;
           const spaceAbove = r.top - 5 - EDGE;
           const above = spaceBelow < needed && spaceAbove > spaceBelow;
@@ -699,17 +900,27 @@ window.__ModuleLoader__.load({
         if (kind === 'rate') {
           setRate(value);
           try { localStorage.setItem(RATE_KEY, String(value)); } catch { /* ignore storage errors */ }
+        } else if (kind === 'source') {
+          chooseSource(value);
         } else {
           setGain(value);
           try { localStorage.setItem(GAIN_KEY, String(value)); } catch { /* ignore storage errors */ }
         }
         setSelectMenu(null);
-        const btn = kind === 'rate' ? rateBtnRef.current : gainBtnRef.current;
+        const btn = kind === 'rate' ? rateBtnRef.current : (kind === 'source' ? sourceBtnRef.current : gainBtnRef.current);
         if (btn) btn.focus();
+      };
+
+      // 清空搜索输入 = 回到分类浏览模式：重置检索词与页码，「换一批 / 下一页」不再携带旧关键词
+      const resetSearchMode = () => {
+        queryRef.current = '';
+        pageRef.current = 0;
+        exhaustedRef.current = false;
       };
 
       const clearSearch = () => {
         setSearchText('');
+        resetSearchMode();
         const input = searchInputRef.current;
         if (input) input.focus();
       };
@@ -744,9 +955,34 @@ window.__ModuleLoader__.load({
         setError('');
         closePopovers();
         try {
-          const items = await fetchPage(cat, 1, q);
+          const data = await fetchPage(cat, 1, q);
           if (token !== searchTokenRef.current) return;
+          const items = data.items;
           if (!items.length) {
+            // 搜索无结果时清空队列并停止播放，避免旧队列继续显示/自动续播
+            const audio = audioRef.current;
+            if (audio) {
+              audio.pause();
+              ignoreErrorRef.current = true;
+              audio.removeAttribute('src');
+              audio.load();
+              ignoreErrorRef.current = false;
+            }
+            queueRef.current = [];
+            currentRef.current = null;
+            setCurrent(null);
+            setPartsState([]);
+            setActivePart(null);
+            activePartRef.current = null;
+            setPlaying(false);
+            setQueueTick((t) => t + 1);
+            queryRef.current = q;
+            pageRef.current = 1;
+            exhaustedRef.current = true;
+            favModeRef.current = false;
+            skippedRef.current = {};
+            setSkipped({});
+            persistState();
             setError(q ? '没有找到相关内容，换个关键词试试' : '没有找到可播放的内容');
             return;
           }
@@ -772,6 +1008,10 @@ window.__ModuleLoader__.load({
         categoryRef.current = category;
         return () => clearTimeout(errorTimerRef.current);
       }, [category]);
+
+      React.useEffect(() => {
+        sourceRef.current = source;
+      }, [source]);
 
       React.useEffect(() => {
         const audio = audioRef.current;
@@ -848,7 +1088,7 @@ window.__ModuleLoader__.load({
         };
         const onKey = (e) => {
           if (e.key !== 'Escape') return;
-          const btn = selectMenu.kind === 'rate' ? rateBtnRef.current : gainBtnRef.current;
+          const btn = selectMenu.kind === 'rate' ? rateBtnRef.current : (selectMenu.kind === 'source' ? sourceBtnRef.current : gainBtnRef.current);
           setSelectMenu(null);
           if (btn) btn.focus();
         };
@@ -865,20 +1105,35 @@ window.__ModuleLoader__.load({
         };
       }, [selectMenu]);
 
-      // 队列面板打开时，把当前正在播放的项滚动到可视范围（居中）
+      // 列表面板打开时，把当前播放/选中项滚动到可视范围（居中）：分集、队列、收藏三个列表统一处理。
+      // 首帧定位后再下一帧兜底一次，避免弹层刚挂载、布局未稳时定位失败。
+      const scrollListToCurrent = (container, item) => {
+        if (!container || !item) return;
+        const elRect = item.getBoundingClientRect();
+        const cRect = container.getBoundingClientRect();
+        const delta = (elRect.top - cRect.top) - (cRect.height / 2 - elRect.height / 2);
+        container.scrollTop += delta;
+      };
+      const scrollCurrentIntoView = (getRefs) => {
+        const run = () => scrollListToCurrent(getRefs()[0], getRefs()[1]);
+        const id = requestAnimationFrame(() => { run(); requestAnimationFrame(run); });
+        return id;
+      };
       React.useEffect(() => {
         if (!showQueue) return undefined;
-        const id = requestAnimationFrame(() => {
-          const el = currentQueueItemRef.current;
-          const container = queueScrollRef.current;
-          if (!el || !container) return;
-          const elRect = el.getBoundingClientRect();
-          const cRect = container.getBoundingClientRect();
-          const delta = (elRect.top - cRect.top) - (cRect.height / 2 - elRect.height / 2);
-          container.scrollTop += delta;
-        });
+        const id = scrollCurrentIntoView(() => [queueScrollRef.current, currentQueueItemRef.current]);
         return () => cancelAnimationFrame(id);
-      }, [showQueue]);
+      }, [showQueue, current && current.bvid]);
+      React.useEffect(() => {
+        if (!showParts) return undefined;
+        const id = scrollCurrentIntoView(() => [partsScrollRef.current, currentPartItemRef.current]);
+        return () => cancelAnimationFrame(id);
+      }, [showParts, activePart && activePart.page, parts.length]);
+      React.useEffect(() => {
+        if (!showFavs) return undefined;
+        const id = scrollCurrentIntoView(() => [favsScrollRef.current, currentFavItemRef.current]);
+        return () => cancelAnimationFrame(id);
+      }, [showFavs, favs.length, current && current.bvid]);
 
       const toggle = () => {
         const audio = audioRef.current;
@@ -932,6 +1187,53 @@ window.__ModuleLoader__.load({
         loadCategory(cat, false);
       };
 
+      // 来源切换：播客来源沿用当前页面（搜索 + 队列），仅切换检索渠道与文案；bilibili 恢复三分类
+      const chooseSource = (id) => {
+        if (id === sourceRef.current) return;
+        ++playTokenRef.current;
+        ++loadTokenRef.current;
+        ++searchTokenRef.current;
+        queryRef.current = '';
+        setSearching(false);
+        setSearchText('');
+        clearTimeout(errorTimerRef.current);
+        skippedRef.current = {};
+        setSkipped({});
+        pageRef.current = 1;
+        exhaustedRef.current = false;
+        queueRef.current = [];
+        setQueueTick((t) => t + 1);
+        sourceRef.current = id;
+        setSource(id);
+        try { localStorage.setItem(SOURCE_KEY, id); } catch { /* ignore */ }
+        const cat = id === 'bili' ? 'music' : PODCAST_CATEGORIES[0].id;
+        setCategory(cat);
+        categoryRef.current = cat;
+        setCurrent(null);
+        setActivePart(null);
+        activePartRef.current = null;
+        currentRef.current = null;
+        setPartsState([]);
+        setShowParts(false);
+        setShowQueue(false);
+        setShowFavs(false);
+        setSelectMenu(null);
+        favModeRef.current = false;
+        setCurrentTime(0);
+        setDuration(0);
+        setError('');
+        setPlaying(false);
+        const audio = audioRef.current;
+        if (audio) {
+          ignoreErrorRef.current = true;
+          audio.pause();
+          audio.removeAttribute('src');
+          audio.load();
+          ignoreErrorRef.current = false;
+        }
+        loadCategory(cat, false);
+      };
+
       const isFav = (bvid) => favs.some((f) => f.bvid === bvid);
 
       const toggleFav = () => {
@@ -947,6 +1249,10 @@ window.__ModuleLoader__.load({
             bvid: item.bvid,
             title: item.title,
             author: item.author || '',
+            src: item.src || null,
+            albumId: item.albumId || null,
+            parts: item.parts && item.parts.length ? item.parts : undefined,
+            source: sourceRef.current,
             category: categoryRef.current,
             cid: activePart ? activePart.cid : null,
             page: activePart ? activePart.page : null,
@@ -967,8 +1273,14 @@ window.__ModuleLoader__.load({
         queryRef.current = '';
         setSearching(false);
         setSearchText('');
-        const item = { bvid: fav.bvid, title: fav.title, author: fav.author };
-        const page = fav.cid ? { page: fav.page, cid: fav.cid, part: fav.part } : null;
+        const item = { bvid: fav.bvid, title: fav.title, author: fav.author, src: fav.src || undefined, parts: fav.parts, albumId: fav.albumId || undefined };
+        const favSource = fav.source === 'itunes' ? 'xmly' : fav.source;
+        if (favSource && SOURCES.some((s) => s.id === favSource) && favSource !== sourceRef.current) {
+          sourceRef.current = favSource;
+          setSource(favSource);
+          try { localStorage.setItem(SOURCE_KEY, favSource); } catch { /* ignore */ }
+        }
+        const page = (fav.cid || fav.page) ? { page: fav.page, cid: fav.cid, part: fav.part } : null;
         const resumeSec = fav.pos || 0;
         // 点击收藏：队列只保留被点击项（不再重置为整个分类第 1 页）
         if (fav.category && fav.category !== categoryRef.current) {
@@ -1032,7 +1344,8 @@ window.__ModuleLoader__.load({
         const idx = item ? queueRef.current.findIndex((v) => v.bvid === item.bvid) : -1;
         const st = {
           category: categoryRef.current,
-          queue: queueRef.current.map((v) => ({ bvid: v.bvid, title: v.title, author: v.author || '' })),
+          source: sourceRef.current,
+          queue: queueRef.current.map((v) => ({ bvid: v.bvid, title: v.title, author: v.author || '', src: v.src || undefined, albumId: v.albumId || undefined, parts: v.parts && v.parts.length ? v.parts : undefined })),
           index: idx >= 0 ? idx : 0,
           page: pageRef.current,
           query: queryRef.current,
@@ -1057,11 +1370,17 @@ window.__ModuleLoader__.load({
         if (restoredRef.current) return;
         restoredRef.current = true;
         const st = readState();
+        const legacySrc = st && st.source === 'itunes' ? 'xmly' : st && st.source;
+        const src = legacySrc && SOURCES.some((s) => s.id === legacySrc) ? legacySrc : 'bili';
+        sourceRef.current = src;
+        setSource(src);
         if (!st) {
           loadCategory('music', false);
           return;
         }
-        const cat = CATEGORIES.some((c) => c.id === st.category) ? st.category : 'music';
+        const cat = src === 'bili'
+          ? (CATEGORIES.some((c) => c.id === st.category) ? st.category : 'music')
+          : (PODCAST_CATEGORIES.some((c) => c.id === st.category) ? st.category : PODCAST_CATEGORIES[0].id);
         const idx = Math.min(Math.max(0, Number(st.index) || 0), st.queue.length - 1);
         const item = st.queue[idx];
         if (!item || !item.bvid) {
@@ -1076,7 +1395,7 @@ window.__ModuleLoader__.load({
         setQueueTick((t) => t + 1);
         pageRef.current = Number(st.page) || 1;
         queryRef.current = st.favMode ? '' : (typeof st.query === 'string' ? st.query : '');
-        const part = st.part && st.part.cid ? { cid: st.part.cid, page: st.part.page, part: st.part.part } : null;
+        const part = st.part && (st.part.cid || st.part.page) ? { cid: st.part.cid, page: st.part.page, part: st.part.part } : null;
         playTrack(item, part, { favMode: Boolean(st.favMode), resumeSec: Number(st.pos) || 0, noSkip: true });
       }, [playTrack, loadCategory]);
 
@@ -1118,8 +1437,11 @@ window.__ModuleLoader__.load({
         try { localStorage.setItem(POS_KEY, JSON.stringify({ x: d.x, y: d.y })); } catch { /* ignore */ }
       };
 
-      const categoryMeta = CATEGORIES.find((c) => c.id === category) || CATEGORIES[0];
+      const categoryMeta = (source === 'bili' ? CATEGORIES : PODCAST_CATEGORIES).find((c) => c.id === category)
+        || (source === 'bili' ? CATEGORIES[0] : PODCAST_CATEGORIES[0]);
       const categoryLabel = categoryMeta.label;
+      const sourceLabel = (SOURCES.find((s) => s.id === source) || SOURCES[0]).label;
+      const searchTip = SEARCH_TIPS[category] || '输入关键词';
       const nowPlaying = current
         ? current.title + (activePart && parts.length > 1 ? ' · ' + activePart.page + '. ' + activePart.part : (current.author ? ' · ' + current.author : ''))
         : (loading ? '加载中…' : '免费音频电台 · 点▶开始');
@@ -1156,11 +1478,12 @@ window.__ModuleLoader__.load({
           h('div', { className: 'bili-pop-title' }, '分集列表', h('small', null, parts.length + ' PARTS')),
           h('button', { type: 'button', className: 'bili-pop-close', onClick: () => setShowParts(false), title: '关闭', 'aria-label': '关闭分集列表' }, Ico.close(13))
         ),
-        h('div', { className: 'bili-pop-body' },
+        h('div', { className: 'bili-pop-body', ref: partsScrollRef },
           parts.length ? parts.map((p) => {
-            const selected = activePart && activePart.cid === p.cid;
+            const selected = activePart && activePart.page === p.page;
             return h('button', {
               key: p.page, type: 'button',
+              ref: selected ? currentPartItemRef : undefined,
               className: 'bili-pop-item' + (selected ? ' is-active' : ''),
               title: p.page + '. ' + p.part + '  [' + fmt(p.duration) + ']',
               'aria-current': selected ? 'true' : undefined,
@@ -1196,7 +1519,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'bili-idx' }, String(i + 1).padStart(2, '0')),
               h('span', { className: 'bili-name' }, v.title)
             );
-          }) : h('div', { className: 'bili-empty' }, '队列为空，点「换一批」或搜索获取内容')
+          }) : h('div', { className: 'bili-empty' }, source === 'bili' ? '队列为空，点「换一批」或搜索获取内容' : '队列为空，点「换一批」获取内容')
         ),
         h('div', { className: 'bili-pop-foot' },
           h('button', {
@@ -1213,10 +1536,13 @@ window.__ModuleLoader__.load({
           h('div', { className: 'bili-pop-title' }, '收藏列表', h('small', null, favs.length + ' SAVED')),
           h('button', { type: 'button', className: 'bili-pop-close', onClick: () => setShowFavs(false), title: '关闭', 'aria-label': '关闭收藏列表' }, Ico.close(13))
         ),
-        h('div', { className: 'bili-pop-body' },
+        h('div', { className: 'bili-pop-body', ref: favsScrollRef },
           favs.length ? favs.map((f) => {
             const catLabel = (CATEGORIES.find((c) => c.id === f.category) || {}).label || f.category;
-            return h('div', { key: f.bvid, className: 'bili-fav-row' },
+            return h('div', {
+              key: f.bvid, className: 'bili-fav-row',
+              ref: current && f.bvid === current.bvid ? currentFavItemRef : undefined,
+            },
               h('button', {
                 type: 'button',
                 className: 'bili-pop-item bili-fav-play',
@@ -1265,42 +1591,63 @@ window.__ModuleLoader__.load({
             )
           ),
           h('button', {
+            ref: sourceBtnRef, type: 'button',
+            className: 'bili-chip' + (selectMenu && selectMenu.kind === 'source' ? ' is-open' : ''),
+            onClick: (e) => toggleSelectMenu('source', e.currentTarget),
+            title: '选择音频来源', 'aria-label': '音频来源：' + sourceLabel,
+            'aria-haspopup': 'listbox', 'aria-expanded': Boolean(selectMenu && selectMenu.kind === 'source'),
+          }, h('span', { className: 'bili-chip-value' }, sourceLabel), Ico.chevron(10)),
+          h('button', {
             type: 'button', className: 'bili-collapse', title: '收起完整面板', 'aria-label': '收起完整面板',
             onClick: () => { closePopovers(); setExpanded(false); },
           }, h('span', null, '收起'), Ico.chevron(14))
         ),
         h('nav', { className: 'bili-tabs', role: 'tablist', 'aria-label': '内容分类' },
-          CATEGORIES.map((c) => h('button', {
+          (source === 'bili' ? CATEGORIES : PODCAST_CATEGORIES).map((c) => h('button', {
             key: c.id, type: 'button', role: 'tab', 'aria-selected': category === c.id,
             className: 'bili-tab' + (category === c.id ? ' is-active' : ''),
             onClick: () => chooseCategory(c.id),
           }, c.label))
         ),
-        h('div', { className: 'bili-search', role: 'search' },
-          h('span', { className: 'bili-search-label' }, categoryLabel),
-          h('span', { className: 'bili-search-divider', 'aria-hidden': 'true' }),
-          h('input', {
-            ref: searchInputRef, type: 'text', className: 'bili-search-input', value: searchText,
-            placeholder: SEARCH_TIPS[category] || '输入关键词',
-            onChange: (e) => setSearchText(e.target.value),
-            onKeyDown: (e) => {
-              if (e.key === 'Enter' && !searching && !loading) {
-                e.preventDefault();
-                runSearch();
-              }
-            },
-            maxLength: 80, autoComplete: 'off', spellCheck: false,
-            'aria-label': '在' + categoryLabel + '分类中搜索', 'aria-busy': searching ? 'true' : undefined,
-          }),
-          searchText ? h('button', {
-            type: 'button', className: 'bili-clear', title: '清空搜索内容', 'aria-label': '清空搜索内容',
-            onMouseDown: (e) => e.preventDefault(), onClick: clearSearch,
-          }, Ico.close(13)) : null,
-          h('button', {
-            type: 'button', className: 'bili-search-btn', disabled: searching || loading,
-            title: searching ? '正在搜索' : '搜索（Enter）', 'aria-label': searching ? '正在搜索' : '搜索',
-            onClick: () => { if (!searching && !loading) runSearch(); },
-          }, searching ? h('span', { className: 'bili-spinner' }) : Ico.search(17))
+        h('div', { className: 'bili-alert-slot' },
+          source === 'bili' ? h('div', { className: 'bili-search', role: 'search' },
+            h('span', { className: 'bili-search-label' }, categoryLabel),
+            h('span', { className: 'bili-search-divider', 'aria-hidden': 'true' }),
+            h('input', {
+              ref: searchInputRef, type: 'text', className: 'bili-search-input', value: searchText,
+              placeholder: searchTip,
+              onChange: (e) => {
+                const v = e.target.value;
+                setSearchText(v);
+                if (!v.trim()) resetSearchMode();
+              },
+              onKeyDown: (e) => {
+                if (e.key === 'Enter' && !searching && !loading) {
+                  e.preventDefault();
+                  runSearch();
+                }
+              },
+              maxLength: 80, autoComplete: 'off', spellCheck: false,
+              'aria-label': '在' + categoryLabel + '分类中搜索', 'aria-busy': searching ? 'true' : undefined,
+            }),
+            searchText ? h('button', {
+              type: 'button', className: 'bili-clear', title: '清空搜索内容', 'aria-label': '清空搜索内容',
+              onMouseDown: (e) => e.preventDefault(), onClick: clearSearch,
+            }, Ico.close(13)) : null,
+            h('button', {
+              type: 'button', className: 'bili-search-btn', disabled: searching || loading,
+              title: searching ? '正在搜索' : '搜索（Enter）', 'aria-label': searching ? '正在搜索' : '搜索',
+              onClick: () => { if (!searching && !loading) runSearch(); },
+            }, searching ? h('span', { className: 'bili-spinner' }) : Ico.search(17))
+          ) : h('div', { className: 'bili-xmly-hint' }, PODCAST_HINT),
+          // 告警悬浮在提示条/搜索栏槽位上方（不替换、不撑高布局）：3 秒自动消失，× 手动关闭兜底
+          error ? h('div', { className: 'bili-alert', role: 'status' },
+            h('span', { className: 'bili-alert-text' }, error),
+            h('button', {
+              type: 'button', className: 'bili-alert-close', title: '关闭提示', 'aria-label': '关闭提示',
+              onClick: () => setError(''),
+            }, Ico.close(12))
+          ) : null
         ),
         h('div', { className: 'bili-quick' },
           h('button', {
@@ -1332,7 +1679,6 @@ window.__ModuleLoader__.load({
             'aria-pressed': favNow,
           }, favNow ? Ico.heartFill(15) : Ico.heart(15)) : null
         ),
-        error ? h('div', { className: 'bili-notice', role: 'status' }, error) : null,
         h('div', { className: 'bili-player' },
           h('div', { className: 'bili-control-row' },
             h('div', { className: 'bili-time' }, h('b', null, fmt(currentTime)), h('span', null, '/ ' + fmt(duration))),
@@ -1412,9 +1758,7 @@ window.__ModuleLoader__.load({
           onError: () => {
             if (ignoreErrorRef.current) return;
             setPlaying(false);
-            setError('音源失效，自动跳过');
-            clearTimeout(errorTimerRef.current);
-            errorTimerRef.current = setTimeout(() => next(true), 600);
+            handlePlayFail('内容无法加载，3秒后跳过');
           },
         }),
         h('div', { className: 'bili-mini-mark', 'aria-hidden': 'true' }, wave(null, 4)),
@@ -1444,23 +1788,30 @@ window.__ModuleLoader__.load({
         )
       );
 
-      const selectValues = selectMenu ? (selectMenu.kind === 'rate' ? RATES : GAINS) : [];
-      const selectedValue = selectMenu ? (selectMenu.kind === 'rate' ? rate : gain) : null;
+      const selectOptions = selectMenu
+        ? (selectMenu.kind === 'rate'
+          ? RATES.map((v) => ({ value: v, label: v + '×' }))
+          : (selectMenu.kind === 'source'
+            ? SOURCES.map((s) => ({ value: s.id, label: s.label }))
+            : GAINS.map((v) => ({ value: v, label: v + '×' }))))
+        : [];
+      const selectedValue = selectMenu ? (selectMenu.kind === 'rate' ? rate : (selectMenu.kind === 'source' ? source : gain)) : null;
       const selectMenuNode = selectMenu ? h('div', {
         ref: selectMenuRef, className: 'bili-select-menu', role: 'listbox',
-        'aria-label': selectMenu.kind === 'rate' ? '播放倍速选项' : '音量增强选项',
+        'aria-label': selectMenu.kind === 'rate' ? '播放倍速选项' : (selectMenu.kind === 'source' ? '音频来源选项' : '音量增强选项'),
         'data-placement': selectMenu.placement,
         style: {
           left: selectMenu.left, width: selectMenu.width,
           ...(selectMenu.placement === 'above' ? { bottom: selectMenu.bottom } : { top: selectMenu.top }),
         },
-      }, selectValues.map((value) => h('button', {
-        key: value, type: 'button', role: 'option', 'data-value': String(value),
-        'aria-selected': selectedValue === value,
-        className: 'bili-select-opt' + (selectedValue === value ? ' is-selected' : ''),
-        onClick: () => chooseSelectValue(selectMenu.kind, value),
-      }, h('span', null, value + '×'), selectedValue === value ? Ico.check(11) : null))) : null;
+      }, selectOptions.map((opt) => h('button', {
+        key: String(opt.value), type: 'button', role: 'option', 'data-value': String(opt.value),
+        'aria-selected': selectedValue === opt.value,
+        className: 'bili-select-opt' + (selectedValue === opt.value ? ' is-selected' : ''),
+        onClick: () => chooseSelectValue(selectMenu.kind, opt.value),
+      }, h('span', null, opt.label), selectedValue === opt.value ? Ico.check(11) : null))) : null;
 
+      // 错误告警悬浮在面板内提示条槽位（bili-alert-slot），不插入流式布局：出现/消失不改变面板高度
       const content = h('div', { className: 'bili-radio-layer' }, mini, fullPanel, partsPanel, queuePanel, favsPanel, selectMenuNode);
       return ReactDOM && typeof ReactDOM.createPortal === 'function'
         ? ReactDOM.createPortal(content, document.body)

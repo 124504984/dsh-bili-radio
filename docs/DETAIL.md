@@ -11,19 +11,22 @@
 
 ## 后端
 
-- `GET /bili-radio/search?category=<id>&page=<n>&q=<keyword>`：`category` 为 `music` / `novel` / `comedy` 之一。
+- `GET /bili-radio/search?category=<id>&page=<n>&q=<keyword>`：`category` 为 `music` / `novel` / `comedy` 之一；`source=xmly` 时 `category` 为喜马拉雅分类（音乐/有声书/相声评书），走按需分页。响应统一为 `{items, exhausted}`（xmly 另带 `total`）：`exhausted` 由服务端判定上游是否真到底，客户端仅据此标记「没有更多」，拉取失败走 502/throw 不计入。
 - `buildSearchPlan(categoryId, rawQuery)`：输入非空时返回 `{ query, keywords: [输入词], order: 'totalrank', filterByCategory: true }`（输入最长 80 字符，原样传给上游，不拼分类标签）；输入为空时返回默认热门候选池计划（`order: 'click'`）。`buildSearchKeywords` 保留为兼容包装，返回 `plan.keywords`。
 - `filterSearchResults(items, categoryId, query)`：有输入时要求结果在标题/标签/作者/简介/分区文本中命中输入词，并按分类词规则筛选（相声小品、音乐、有声小说各不相同），同时剔除明确的 AI MV、教程、解说、Reaction、新歌等噪声标题；有输入时采用上游综合相关度顺序，不再随机打乱。
 - 默认批次用 `Promise.allSettled` 合并：单个上游批次失败不会导致整个分类加载失败；全部失败才返回 502。
 - 默认分类浏览映射后过滤付费与重复项，随机打乱并最多返回 30 条；用户搜索路径过滤付费、重复项与分类不相关项后最多返回 30 条。
-- `GET /bili-radio/parts?bvid=<BV>`：返回分集列表（page、cid、part、duration）。
-- `GET /bili-radio/stream?bvid=<BV>&cid=<id>`：支持 Range 的同源音频代理，保持原有行为不变。
+- `GET /bili-radio/parts?bvid=<BV>`：返回 B 站分集列表（page、cid、part、duration）。
+- `GET /bili-radio/xmly-tracks?albumId=<id>&size=<n>`：喜马拉雅专辑分集懒加载（play/v1/show，免登录），返回 `{parts:[{page,cid:0,part,duration(秒),trackId}]}`，size 上限 50、默认 15。
+- `GET /bili-radio/stream?bvid=<BV>&cid=<id>`：B 站音频代理，支持 Range。
+- `GET /bili-radio/stream?trackId=<id>`：喜马拉雅播放代理——现取 baseInfo 签名 URL 并 AES-128-ECB 解密后转发，支持 Range；签名 URL 有时效，不缓存。
+- `GET /bili-radio/stream?src=<url>`：外部直连音频代理（白名单域名校验），保留兼容旧版存档。
 
 ## 客户端状态
 
 - 队列保存在 `queueRef`，队列变化通过 `queueTick` 触发重绘；`queryRef` 记录当前队列对应的搜索词，并随 `bili-radio-state` 持久化（`query` 字段）。
 - 搜索与分类加载各有取消令牌；切换分类会清空搜索框与当前搜索词，收藏跳转会清空搜索状态并只保留被收藏项为队列。
-- 搜索成功：替换队列、重置跳过集合与页码、`favMode=false`、落盘并从首项开始加载分集/播放；无结果时只提示，不破坏当前播放。
+- 搜索成功：替换队列、重置跳过集合与页码、`favMode=false`、落盘并从首项开始加载分集/播放；无结果时清空队列并停止播放（详见 0.2.8），上游/网络失败时只提示、保留队列。
 - 文本输入不走 `localStorage`，只在点击搜索时提交；`bili-radio-rate`、`bili-radio-gain` 选择时立即写入并同步 React 状态与音频节点。
 
 ## 浮层定位算法
@@ -120,3 +123,124 @@
 - `.bili-vol-toggle` 将松石色小喇叭与「音量」文字合成一个透明 `28px` 高点击区：未静音悬停时切为带 `×` 的静音喇叭图标并加深颜色；静音时持续显示静音图标。
 - 点击图标或文字均切换静音：`toggleMute` 将音量记为 0 并保存最后非零音量，再点恢复；静音时滑块归零并降为 0.55 不透明度，`aria-valuetext` 为「已静音」；静音状态下把滑块拖到大于 0 的值会自动解除静音。
 - 真实 `client.js` + React 18 + 3080 隔离验证 8/8 通过：初始和悬停图标显示、点击图标静音、点击文字恢复、记住 35% 并恢复、静音时拖动到 60% 自动解除静音；版本升至 `0.2.7`。
+
+## 0.2.8 分类 + 多关键词包含搜索与空结果清队列
+
+- `splitKeywords` 按空格、逗号、顿号、分号、竖线、斜杠、加号拆分输入（最多 6 个词、去空去重）；`buildSearchPlan` 对每个词并行发「分类词 + 词」与「词」两组查询（最多 8 路），合并去重后再做分类白名单与包含匹配，标题命中权重高于标签/作者/简介，解决「小说分类搜『鬼』找不到《鬼吹灯》」和分隔符不拆分的问题。
+- `filterSearchResults` 的本地匹配保持为包含（`includes`）而非精确相等，分类规则由 `SEARCH_FILTERS` 决定；搜索结果最多返回 30 条。
+- `runSearch` 在无结果时清空 `queueRef`、停止并卸载音频（用 `ignoreErrorRef` 屏蔽卸载触发的自动跳过）、清空当前项/分集/跳过集合、重置页码并落盘，避免旧队列残留在「播放队列」中。
+- 离线单元测试验证：多分隔符拆分、分类+关键词计划生成、小说+「鬼」命中含「鬼」的有声书且不命中鬼畜/音乐、无匹配返回空；版本升至 `0.2.8`。
+
+## 0.2.9 关键词严格匹配标题
+
+- `filterSearchResults` 将关键词包含匹配由「标题+标签+作者+简介+类型」收紧为**仅标题**（分类白名单 `SEARCH_FILTERS[categoryId].include` 仍可查看标签/类型/作者以判定分类）；排序分值同步只按标题命中的关键词数计，同分按播放量降序，避免标题无「鬼」但标签含「鬼故事」的内容混入队列。
+- 上游召回限制实测：`keyword=鬼` 在 `totalrank`/`click` 排序第 1–5 页均无《鬼吹灯》，`keyword=鬼吹灯` 才有；故该限制属上游相关性排序，非本地过滤造成。
+- 版本升至 `0.2.9`。
+
+## 0.2.10 分类子类词独立检索与翻页去重
+
+- 废弃 v0.2.9 将分类词合并成单一词（如「有声小说 鬼」）的做法：`SEARCH_SUBCATEGORY_TERMS` 按分类列出独立子类词——音乐：音乐、歌曲、MV、现场、原创音乐；小说：小说、有声书、听书、广播剧、评书；相声小品：相声、小品、脱口秀、二人转。`buildSearchPlan` 对每个用户关键词（最多前 4 个）分别与每个子类词组合成独立上游查询，关键词本身再单独一路，其余关键词只查自身；各路均以用户原词加子类词交给 B 站 `search/type`，不自行造词。
+- 离线单测：小说「鬼」生成 6 路（小说 鬼/有声书 鬼/听书 鬼/广播剧 鬼/评书 鬼/鬼）；相声小品「赵」生成 5 路（相声 赵/小品 赵/脱口秀 赵/二人转 赵/赵）；音乐「周杰伦」生成 6 路。
+- `searchCategory` 用户搜索路径改为累积候选池：按页补齐每一路查询，最多 6 路并发，合并去重后经 `filterSearchResults`（标题包含任一关键词 + 分类白名单）筛选并按标题命中词数×3、播放量排序；按已发出 bvid 递增取每页 30 条，新页加入后即便候选池重新排序也不会重复先前页面的条目。候选池 5 分钟过期、最多保留 12 个查询键。分类浏览路径保持原有随机排序。
+- 独立进程实测（上游 B 站）：小说「鬼」第 1、2 页各 30 条，标题含「鬼」30/30，合计 60 条去重后 60 条、翻页重复 0；相声小品「赵」两页 28+15=43 条全含「赵」，覆盖相声、小品、二人转等，去重后 43 条；音乐「周杰伦」第 1 页 30 条全含「周杰伦」，含 MV、歌曲、现场等。
+- 上游限制如实记录：2027-01-01 实测「鬼」与各子类词组合在 `totalrank` 下第 1–5 页均无《鬼吹灯》，仅直接搜「鬼吹灯」可召回；属上游召回限制，非本地过滤或合并词导致。
+- 上游风控兜底：B 站对高频搜索返回 HTTP 412 + HTML 拦截页（实测当天大量测试请求触发，等待数分钟至更久自动解除），`fetchSearchKeyword` 对非 200 或非 JSON 响应统一抛出「上游搜索暂不可用(HTTP 状态码)」的明确报错，不再出现 JSON 解析异常；部分子类查询被风控时仍返回其余成功的查询结果。
+- 版本升至 `0.2.10`。
+
+## 0.2.11 列表打开自动定位当前播放项（三分集/队列/收藏）
+
+- 回归修复与补全：队列定位逻辑本身未删（`30402df` 引入），但仅覆盖队列且用单次 `requestAnimationFrame` 在弹层刚挂载、布局未稳时可能失效；分集与收藏列表从未有定位，用户感知为「所有列表都不定位了」。
+- 统一实现 `scrollListToCurrent`（居中定位）+ `scrollCurrentIntoView`（首帧定位后再下一帧兜底一次）；三个列表各自挂滚动容器 ref 与当前项 ref：分集 `partsScrollRef/currentPartItemRef`（选中分集）、队列 `queueScrollRef/currentQueueItemRef`、收藏 `favsScrollRef/currentFavItemRef`（`f.bvid === current.bvid` 的行）。
+- 依赖项扩展：切歌、切换分集、收藏增删后若列表仍处于打开状态会重新定位。
+- 版本升至 `0.2.11`。
+
+## 0.2.12 多来源电台：喜马拉雅与 iTunes 播客
+
+- 完整控制台顶部「收起」按钮前新增**来源下拉选择器**（复用倍速下拉的 `bili-chip` 扁平形态与 `toggleSelectMenu` 菜单，非独立按钮组）：`bilibili / 喜马拉雅 / iTunes播客` 三来源，选择持久化到 `localStorage`（`bili-radio-source`），刷新后恢复。
+- 切换来源时重置队列、分类与音频并按新来源加载；播客来源使用独立分类页签（有声小说 / 相声小品 / 鬼故事），搜索框提示词同步切换。
+- 服务端新增播客检索链路：iTunes Search API 按关键词检索播客节目（`media=podcast&country=CN`），抓取各节目 RSS feed 解析 `<enclosure>` 音频地址，只收录免费单集（`isPay` 过滤），音频域名必须命中白名单（ximalaya/xmcdn/qingting/qtfm/apple/firstory）才允许代理；结果缓存 5 分钟。
+- 根因修复一：iTunes 返回的 feedUrl 多为 `http://`（如喜马拉雅专辑 XML），而 `get()`/`openStream()` 原仅支持 https，整条链路静默全灭（0 条结果）。现两函数均按 URL 协议自动选择 `http`/`https` 模块，feed 地址同时做 `http→https` 升级。
+- 根因修复二：喜马拉雅 WAF 对跨站请求头（B 站 Referer/Cookie）与连续高频请求会返回 406 并临时封 IP（实测 4 并发即触发，约 45 秒后恢复）。feed 抓取改为干净请求头（`Accept:*/*`、显式清空 Cookie、喜马拉雅 feed 带自身 Referer），并发降为 2 并加 300ms 间隔；`get()` 支持空值 header 跳过以便显式清除默认 B 站 Cookie。
+- 播客单集经 `/bili-radio/stream?src=` 直连代理播放（白名单校验、不带 B 站凭据），客户端 `attachAndPlaySrc` 走同一进度/续播/收藏链路；收藏与状态持久化携带 `src`/`source` 字段。
+- 3080 实测：`[xmly] 有声小说` 30 条/3921ms、`[itunes] 相声` 24 条/3096ms、`[itunes] 鬼故事` 30 条/3377ms，音频代理均 206（audio/mp4、audio/mpeg、audio/x-m4a）；`[bili] music` 回归 30 条正常。
+- 版本升至 `0.2.12`。
+
+## 0.2.13 来源精简与播客分页
+
+- 移除 `iTunes播客` 来源（内容与喜马拉雅高度重合，用户裁定只保留两个来源）：来源下拉仅 `bilibili / 喜马拉雅`；服务端检索路由只认 `xmly` 为播客来源。旧存档状态与收藏中 `source=itunes` 自动映射为 `xmly`（收藏经 `src` 直连播放，不受来源切换影响）。
+- 播客分类改为对齐喜马拉雅官网：`音乐 / 有声书 / 相声评书`（原 有声小说 / 相声小品 / 鬼故事）；旧存档分类自动回退到第一个分类。
+- 修复喜马拉雅来源队列「下一页」无反应：根因是服务端播客检索忽略 `page` 参数、始终返回同一批缓存 30 条，客户端按 bvid 去重后无新条目。现缓存完整候选池（10 feed × 每 feed 10 集，上限 90 条），按页码切片每页 30 条，最多追加 3 页；池取完返回空数组，客户端标记 exhausted。
+- `PODCAST_EPISODES_PER_FEED` 由 6 提至 10（仅解析已下载的 RSS，无额外网络请求），保证候选池支撑 3 页。
+- 复合词分类「相声评书」在 iTunes 索引 0 召回（实测：相声=7、评书=3、有声书=13、音乐=20 条结果）：新增 `PODCAST_CATEGORY_TERMS` 将其拆为独立子类词（相声 / 评书）分别检索再合并去重（与 B 站来源的子类词策略一致）。
+- 3080 实测：有声书 p1/p2/p3 各 30 条、页间重复 0（缓存命中 9ms）；相声评书 p1 30 条（3079ms，相声+评书双池合并）、p2 30 条重复 0；音乐 30 条；`source=itunes` 如预期不再走播客分支；bili music 回归 30 条；p2 首条音频代理 206 audio/mp4。
+- 版本升至 `0.2.13`。
+
+## 0.2.14 喜马拉雅去搜索框与专辑级队列
+
+- 喜马拉雅来源移除搜索框，只保留分类浏览（音乐 / 有声书 / 相声评书）：原搜索框位置改为虚线提示条「选择分类 · 点「换一批」浏览免费播客」（`.bili-xmly-hint`）；B 站来源搜索框不变。服务端无需改动（`q` 缺省时自动以 `category` 作检索词）。
+- 喜马拉雅队列从「打散单集」改为**专辑级**：一个 feed（专辑）= 一个队列项（`title`=专辑名、`author`=频道 `itunes:author`、`bvid`=专辑名哈希），单集内嵌在条目 `parts` 数组作为分集列表（每专辑最多 15 集），对齐 B 站「视频=队列项、分P=分集列表」的结构。
+- 客户端 `playTrack` 新增专辑分支：`item.parts` 存在时直接以内嵌分集为分集列表，播指定分集或第一集（`/bili-radio/stream?src=` 直连）；旧版单集直连条目（`item.src`）保留兼容历史存档。
+- 分集定位从 `cid` 改为 `page`：分集续播/回退（`playNextPart`/`playPrevPart`）、分集面板选中态、滚动定位 effect 均按 `page` 定位（播客分集 `cid` 恒为 0，按 `cid` 定位会永远命中第一集）。
+- 收藏与状态持久化携带 `parts`：专辑收藏可恢复正确分集与播放位置；恢复时分集定位兼容 `cid` 与 `page`。
+- iTunes 召回扩量：`limit` 20→200（实测 limit=20 时音乐仅取前 20 条、喜马 feed 召回不足；limit=200 时音乐 78 / 有声书 44 / 相声 14 / 评书 15 个喜马 feed）；`PODCAST_FEEDS_PER_SEARCH` 10→15、`PODCAST_MAX_ITEMS` 30→10（每页 10 张专辑，专辑池 1-3 页）；「换一批」池尽随机回跳按来源区分（xmly 限 1-2 页避免落空页，B 站保持 1-4）。
+- 专辑去重按专辑名、检索合并去重按专辑 `bvid`；分集 URL 仍经 `isAllowedAudioHost` 白名单过滤（stream 端点另有 403 兜底）。
+- 付费内容边界：喜马拉雅公开 RSS feed 本身只收录免费单集（实测 feed 内 pay/vip/price/charge 等付费关键词 0 命中），「只展示免费前 N 集」由 feed 边界天然满足，无需额外过滤。
+- 3080 实测：有声书 15 张专辑（p1=10/p2=5/p3=0，冷载 4382ms）、相声评书 21 张（p1=10/p2=10/p3=1，冷载 7616ms，相声+评书双池合并）、音乐 15 张（p1=10/p2=5），页间重复均 0；第 2 集音频代理 206（content-range 正常，144MB 文件）；B 站 music 回归 30 条（252ms）。
+- 版本升至 `0.2.14`。
+
+## 0.2.15 喜马拉雅原生 API 全链路（去 iTunes/RSS）
+
+- **架构变更**：喜马拉雅来源彻底移除 iTunes 索引检索 + RSS feed 解析链路，改为直连喜马拉雅官网原生 API（免登录免令牌），三个端点均经离线 JS 包逆向 + 实测验证：
+  - 分类专辑：`GET /revision/category/v2/albums?categoryId=<2音乐|3有声书|12相声评书>&pageNum&pageSize=20`（ret=200，total≈3000）；字段 albumId/albumTitle/albumPlayCount/isPaid/albumUserNickName/intro 等。
+  - 分集列表：`GET /revision/play/v1/show?id=<albumId>&num&sort=-1&size&ptype=0`（ret=200）；`data.tracksAudioPlay[]` 含 trackId/trackName/duration(秒)/albumId 等。
+  - 播放 URL：`GET /mobile-playpage/track/v3/baseInfo/<时间戳>?device=web&trackId&trackQualityLevel=1`（**ret=0** 为成功，非 200）；`trackInfo.playUrlList[]` 6 条音源（M4A_64/MP3_64/128KMP3/M4A_24/MP3_32/AAC_24），每项 url 为 AES 密文。
+- **AES 解密**：`playUrlList[].url` 为 Base64url 编码的 AES-128-ECB 密文（密钥 16 字节 hex，取自网页播放器 JS 包 `Ke` 函数），PKCS7 填充；解密得 `https://a.xmcdn.com/storages/....mp3?sign=...&buy_key=...&timestamp=...&token=...&duration=<秒>`。签名 URL 有时效，必须播放时现取，不缓存进队列。音质优先序 `128KMP3 > M4A_64 > MP3_64 > M4A_24 > MP3_32 > AAC_24`。
+- **Referer 陷阱（根因排查所得）**：baseInfo 接口对 `Referer: https://www.ximalaya.com/`（首页）返回 ret=1001「系统繁忙」；实测无 Referer / 专辑页 Referer / 任意第三方 Referer 均正常（ret=0）。修复：`xmlyTrackPlayUrl` 不传 Referer；`xmlyGetJson` 统一清除 B 站 Cookie（`Cookie: ''` 经 `get()` 空值过滤生效）。
+- **有声书免费密度问题**：有声书分类默认排序前 20 张中仅 1 张免费（isPaid=false），3 页共约 2-3 张，不够一页队列。实测 `sort=2` 参数将密度提升至 5-7/20（3 页共 16 张免费）；音乐（17/20）与相声评书（12/20）默认排序密度已够，保持不变。新增 `XMLY_CATEGORY_SORT` 配置按分类追加排序参数。
+- **分集懒加载**：专辑条目不再内嵌 parts（原生 API 无法在列表阶段批量取分集），改为客户端点击时经 `/bili-radio/xmly-tracks?albumId=` 按需拉取 15 集并回写队列条目（切集/收藏/持久化复用，避免重复请求）。
+- **客户端 trackId 播放路径**：新增 `attachAndPlayTrackId`（`/bili-radio/stream?trackId=`）；`playTrack` 分支顺序：内嵌 parts（旧版兼容）→ albumId 懒加载 → 旧版 src 直连 → B 站 pagelist。分集续播/回退（`playNextPart`/`playPrevPart`）经 `playTrack(item, part)` 重入，trackId 路径自然贯通。
+- **持久化补全**：收藏条目、收藏恢复、队列状态持久化三处均携带 `albumId`，确保刷新/重开后懒加载分支可用。
+- **废弃端点记录**：`/revision/play/v1/audio`（404）、`/revision/album/v1/getTracksList`（407 webtk 缺失）、`/revision/search/main`（风控 riskLevel=5）均不可用；分类接口的 isFree/freeType/priceType/payType/filterType 等猜测参数均无效（API 忽略未知参数）。
+- **WAF 纪律**：喜马拉雅对连续高频请求软封（实测连续 ~25 次返回 204/.xml，冷却 20-30s 恢复）；池构建用 800ms 间隔（`PODCAST_STAGGER_MS`），测试请求间隔数秒。
+- 3080 实测（请求间隔 4-5s）：有声书 p1=10/p2=2（sort=2 池 16 张免费）、音乐 p1=10、相声评书 p1=10（首张单田芳《乱世枭雄》）；xmly-tracks 15 集（duration 秒数正确）；stream trackId HTTP 206（8.5MB 文件，ID3 头正常）；B 站 music 回归 30 条 + parts + stream 206 全过。
+- 版本升至 `0.2.15`。
+
+## 0.2.16 喜马拉雅按需分页与换一批重构
+
+- **背景（用户质疑）**：官网相声评书分类有 50 页内容，但 0.2.15 的队列「下一页」最多 33 项；且池缓存过期重建撞 WAF 软封时返回空池导致整页空。核查确认：0.2.15 的 `buildPodcastPool` 只拉上游前 3 页（`PODCAST_CATEGORY_PAGES=3`）+ isPaid 过滤 + 90 上限，队列按 10 条/页切片该池——池尾即空，属自设截断缺陷；`isPaid=true` 与官网 VIP 角标一一对应（相声评书 p1 逐张核对 8 VIP / 12 免费），未误滤非 VIP 专辑。
+- **按需分页（服务端）**：删除预建池，改为每分类一个免费专辑缓冲游标 `xmlyBuffer`（`{at, items, seen, upstreamPage, exhausted, total}`，上限 `PODCAST_BUFFER_MAX=400`）。`searchPodcast(term, page)` 按请求页码补拉上游分类页（`PODCAST_MAX_FETCH_PER_REQ=4` 页/请求，页间 800ms stagger）填充缓冲至覆盖 `page*10`；`exhausted` 仅在上游真到底（空页或 `upstreamPage*20 >= total`）时为 true；拉取失败保持缓冲原样、不标 exhausted。响应新增 `exhausted`/`total` 字段（B 站路径统一带 `exhausted: !items.length`）。
+- **上游单页缓存（serve-stale）**：`xmlyPageCache`（key=`categoryId|sortSuffix|pageNum`，TTL 5 分钟，上限 60 条）只缓存成功响应；拉取失败（WAF 软封/网络抖动）绝不写空，有旧值回退旧值、无旧值才抛错——即「返回空池时不替换缓存」。
+- **换一批重构（客户端）**：删除随机跳页（旧逻辑：无搜索词时翻到 ≥8 页或池尾后喜马拉雅随机回跳 1-2 页、B 站 1-4 页）与固定页数上限；改为纯顺序翻页（`pageRef += 1`）整体替换队列；服务端确认上游到底且已在第 1 页才提示「没有更多结果」，否则回卷第 1 页开始新一轮；拉取失败（exhausted=false 且空）页码回退一步、提示「加载失败，请稍后重试」，下次点击可重试同一页。`fetchPage` 改返回 `{items, exhausted}`，四个调用点（appendNextPage/loadCategory/switchBatch/runSearch）同步适配；exhausted 标记只信服务端确认，不再以「空结果」推断。
+- 3080 实测（请求间隔 3-4s）：相声评书 p1-p5 每页满 10 项（旧版 p4 仅 3 项）、exhausted=false、total=3000；p1-p5 共 50 个唯一 bvid、重复 0；B 站 music 回归 30 条 + exhausted=false。
+- 版本升至 `0.2.16`。
+
+## 0.2.17 不可播内容识别与播放失败体验修复
+
+- **背景（用户反馈）**：相声评书某专辑（albumId=86516673《聚仙亭》）在插件内 15 集反复「加载→无法播放→跳过」，页面被提示条抬升回落、点不到队列/换一批；同一专辑在网页端播放正常。
+- **根因排查**：该分集 baseInfo 对 device=web/mobile、有无 Referer、有无 trackQualityLevel 等全部参数变体均返回 ret=1001「系统繁忙」，而对照免费分集（trackId=238092）同参数 ret=0——属**内容级限制**而非参数问题。网页播放器 JS 包（离线逆向）显示 `queryPayTrack` 请求携带 `withCredentials`（会话 Cookie）与可选的 `ctn`/异步签名头（`qe()` 注册提供器，未登录/未注册时为空）：该专辑内容带防爬/登录限制，网页端靠登录态或会话取得播放地址，服务端匿名请求被拒。分集列表接口（play/v1/show）对象**无任何付费字段**（仅 index/trackId/trackName/duration/isCopyright 等），故无法在列表阶段预过滤。
+- **服务端识别**：`xmlyTrackPlayUrl` 改返回 `{url, trackInfo}`；stream 路由 trackId 分支：① `trackInfo.isPaid && !isVipFree && !isFree` → 403「该分集为 VIP/付费内容，无法匿名播放」；② baseInfo ret=1001 → 403「该分集带防爬/登录限制，无法匿名播放」，并按专辑计数（`xmlyBusyCount`），同一专辑连续 2 次记坏专辑；③ CDN 代理上游 401/403 同样记坏专辑。坏专辑记忆 `xmlyBadAlbum`（TTL 30 分钟）：`searchPodcast` 缓冲扩展与切片前均排除，实现「获取时过滤已知不可播内容」。
+- **客户端体验**：① 播放失败告警悬浮在面板内提示条/搜索栏槽位（`.bili-alert-slot` position:relative 包裹原行，`.bili-alert` position:absolute inset:0 悬浮覆盖）：不替换原元素、不改变面板高度，无页面抬升回落；文案短「内容无法加载，3秒后跳过」，3 秒自动消失（useEffect 计时）并带 `×` 手动关闭兜底；② 失败后 3 秒自动跳过**队列当前项（整张专辑）**而非专辑内下一分集（`errorTimerRef` 3000ms → `next(true, true)`，`queueOnly` 通道绕过 `playNextPart()` 续播），不再设连续失败停跳上限；③ `attachAndPlayTrackId` 增加 albumId 参数透传 stream 路由（服务端记坏专辑依据）。
+- 3080 实测：防爬分集第 1/2 次均 403 明确提示且第 2 次记坏专辑；免费分集 206 回归正常；相声评书 p1=10 回归正常。
+- **搜索状态重置修复**：`clearSearch`（搜索框 ×）此前只清空输入框、不重置 `queryRef`/`pageRef`/`exhaustedRef`，导致清空搜索后点「换一批」仍走旧关键词的搜索路径（队列仍含旧关键词内容）；新增 `resetSearchMode()` 统一回浏览模式，× 按钮与搜索框 onChange（输入清空即回）两处接入。
+- **B 站风控纪律（实测教训）**：对 B 站搜索接口连续高频探测触发 412 HTML 拦截页（首轮探测无间隔、后续回归 1.5s 间隔均触发）；冷却 90s 后按 ≥4s 间隔回归通过：comedy/郭德纲 p1=200 有结果；novel/鬼吹灯 直搜 p1=30 条且 30 条标题全含「鬼吹灯」——证明「搜单字鬼不返回鬼吹灯」是上游相关性召回问题，非插件过滤或截断；代码无页数/条数上限（page 透传、候选池累积全页），队列条数上限即当时上游多路并集。注意：首轮探测中「单字组合词第 2 页起空页、exhausted 真实」系 412 风控降级所致（冷却后同词 p2 恢复 20 条/页），该旧结论已作废。
+- **鬼吹灯召回核查（2027-01-02，用户质疑收尾）**：用户截图为登录态视频页签（keyword=鬼小说，鬼吹灯列第 7、约 47 条/页×24 页）；匿名旧接口与匿名 wbi 签名接口（网页视频页签实际地址 `/x/web-interface/wbi/search/type`）同词 p1+p2 均 20 条/页、numPages=50、numResults=1000、前 40 无鬼吹灯；匿名 SSR 页顶部列表与登录态完全不同。结论：差异源为**登录个性化排序**，非地址用错、非关键词拼装（插件搜「鬼」+子类组合，与截图「鬼小说」不同词但匿名同词亦不召回）、非本地过滤（filterSearchResults 对鬼吹灯标题实测通过）；插件保持匿名免登录设计，无法复现登录态排序。
+- **搜索组合词序修复（2027-01-02 用户实测）**：B 站搜索对前置词加权更高；用户综合页签实测「小说 鬼」翻 10 页不召回《鬼吹灯》、「鬼 小说」第 2 位即召回。`buildSearchPlan` 组合顺序由「分类词在前」改为「用户词在前」（如「鬼 小说」，路数不变）。注意：插件搜索走视频页签（search_type=video）+ 匿名，匿名视频页签该书无论词序均不进前页（实测「鬼 小说」p1 无鬼吹灯）；用户成功测试为综合页签+登录态，如需复现须将搜索端点切换为综合页签（匿名 search_type=multi 实测返回 HTML 拦截页，未验证）。
+- **综合页签端点核查（2027-01-02，用户批准切换后实测否决）**：用户批准「搜索端点切到综合页签」，但匿名实测综合聚合接口 `/x/web-interface/search/all/v2`（未签名）与 `/x/web-interface/wbi/search/all/v2`（wbi 签名，签名被接受 code=0）对 keyword=「鬼 小说」均返回**全部分组 0 条**（tips/brand_ad/…/video 全空）——综合页签结果依赖登录态/个性化，匿名访问拿空分组。若切换端点插件搜索将直接空手，故**保持 search_type=video 不切换**；数量少于网页端的差异源=登录个性化+综合页签匿名不可用+插件队列每页 30 条切片与分类过滤（设计内）。补充复测：带真实 buvid Cookie（finger/spi 取 buvid3/buvid4）all/v2 仍全空分组——Cookie 不是差异变量；网页未登录综合页签的内容来自 SSR 路径（匿名 SSR 页有内容但排序与登录态不同、鬼吹灯仍不在顶部），并非该 API；插件 B 站 Cookie 为**每请求头**设计（bili.js 静态占位 buvid3 仅挂 B 站 get/stream 请求，喜马拉雅请求显式 `Cookie:''`，白名单直连音频不带 Cookie），无全局状态，来源切换无需重设/清空。
+- **分集正序与全量修复（2027-01-02 用户反馈）**：连载专辑分集列表出现倒序（1915→1907）且只有 15 集。根因：① `play/v1/show` 的 `sort=-1` 是**站点默认序**而非固定正序——完结专辑默认最旧在前、连载专辑默认最新在前（实测两种都存在），客户端按原序渲染故呈现倒序；② 旧实现单页 `size=15` 截断，长专辑（1900+ 章）只取前 15 集。修复：`xmlyAlbumTracks` 改全量分页（`size=100` 循环至 `hasMore=false`，上限 40 页=4000 集，页间 800ms 防 WAF），拉全后比较首尾 `trackId` 统一正序（首>尾 说明默认序为倒序则整体反转），每专辑缓存 30 分钟（`xmlyTracksCache`）防重复点击连发请求；路由 `/bili-radio/xmly-tracks` 去掉 size 参数。3080 实测：相声评书连载长专辑 376 集全量正序（1.1【960年】→207.1【1333年】，旧版仅 15 集）、音乐专辑 3 集正常；上游默认序本为正的专辑反转分支不触发、结果无损。用户那张连载专辑（红尘揽艳，1900+ 章）在当前分类页 p1-p8 未再定位到（队列疑为早前缓冲残留），待用户刷新后点专辑复验倒序→正序。
+- 版本升至 `0.2.17`。
+
+## 0.2.18 分集渐进加载、上游原序与换一批即停
+
+- **截断根因（实测定位）**：上游 `play/v1/show` **忽略 `size` 参数、固定每页 30 条**（albumId=16847092 实测 page 1/12/13/14 均 len=30）；0.2.17 的 `XMLY_TRACKS_MAX_PAGES=40` 实际只覆盖 40×30=1200 集，2000+ 章专辑（红尘揽艳）被截断在 1200 集、首集停在 916。响应无 `totalCount` 字段，仅 `hasMore` 可判到底。
+- **渐进式加载（服务端）**：`xmlyAlbumTracks` 改渐进式——同步只取第 1 页（30 条）立即返回 `{parts, done}` 供客户端即播；后续页由服务端后台循环按 **2s 间隔**（`XMLY_TRACKS_BG_INTERVAL_MS`）逐页追加写入状态与缓存；页数上限提至 200 页（按 30 条/页折算 6000 集）。撞 WAF 软封（抛错、或空页但 `hasMore=true` 的异常形态）记断点时间 `blockedAt` 并停循环，**冷却 90s**（`XMLY_TRACKS_WAF_COOLDOWN_MS`）后由后台定时器自动续拉；客户端请求（播放/打开分集列表/到末集续播）亦为续拉触发时机，冷却未满时仅返回已取部分。
+- **排序保持上游原序**：删除 0.2.17 的首尾 `trackId` 比较反转逻辑，分集列表保持 `sort=-1` 站点默认序（连载专辑最新在前、完结专辑最旧在前），与官网一致。
+- **换一批即停（客户端）**：`switchBatch` 点击瞬间暂停 audio 并清除待跳过计时（`errorTimerRef`），不再等新一批加载完成才停播。
+- **客户端数据驱动增长**：`playTrack` 的 albumId 分支前置（持久化的半截 parts 不再短路懒加载分支）；后台续拉期间每 3s 轮询一次服务端缓存（不产生上游请求），列表长度变化才更新分集状态与计数徽标，不触碰播放与页面布局；`playNextPart` 改异步——已到列表末尾但服务端仍在补全时先拉一次，增长则续播新末集，否则落回队列逻辑；打开分集列表弹层时若仍在补全立即拉一次。
+- 3080 实测（albumId=16847092，1372 集）：t0 返回 30 集 `done=false`（首集「第1章 贱人，沉塘」），7s 后增长至 120 集 `done=false`，顺序保持上游原序；后台 2s 间隔续拉节奏符合预期。
+- 版本升至 `0.2.18`。
+
+## 0.3.0 版本升级与发布镜像同步
+
+- 本版本无新增功能，按用户指令将版本号由 `0.2.18` 升为 `0.3.0`。
+- 发布镜像（GitHub 仓库）上次同步点为 0.2.7（`695dff0`）；本次同步将 0.2.8-0.3.0 的全部本地改动一次性推送，保持仓库与代码同步。
+- 版本升至 `0.3.0`。
